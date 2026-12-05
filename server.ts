@@ -5,7 +5,7 @@ import crypto from 'crypto';
 import fs from 'fs';
 import { WebSocketServer, WebSocket } from 'ws';
 import { createServer as createViteServer } from 'vite';
-import type { Room, Participant, ChatMessage, JoinRequest, WSMessage, SelfDestructDuration } from './src/types.ts';
+import type { Room, Participant, ChatMessage, JoinRequest, WSMessage, SelfDestructDuration, PrivateChatSession, OnlineUser, RoomInvite } from './src/types.ts';
 
 const app = express();
 const server = http.createServer(app);
@@ -17,15 +17,106 @@ app.use(express.urlencoded({ extended: true, limit: '50mb' }));
 // In-Memory Room Store & Persistent Cache
 const rooms = new Map<string, Room>();
 const clientSockets = new Map<WebSocket, { roomId: string; participantId: string; isHost: boolean }>();
+// Fast room-to-sockets index so broadcasting to 50+ users in a room is O(room_participants) instead of looping all server sockets
+const roomSockets = new Map<string, Set<WebSocket>>();
+// Live online user presence across home page and rooms (strictly real active connections)
+const presenceSockets = new Map<WebSocket, OnlineUser>();
+
+function getOnlineUsersList(): OnlineUser[] {
+  const byId = new Map<string, OnlineUser>();
+  for (const [ws, user] of presenceSockets.entries()) {
+    if (ws.readyState !== WebSocket.OPEN) continue;
+    const existing = byId.get(user.id);
+    if (!existing) {
+      byId.set(user.id, user);
+    } else {
+      // Prefer in_room status or non-default display name if user has multiple tabs
+      byId.set(user.id, {
+        ...existing,
+        name: user.name && user.name !== 'Guest' ? user.name : existing.name,
+        status: user.status === 'in_room' || existing.status === 'in_room' ? 'in_room' : 'home',
+        roomId: user.roomId || existing.roomId || null,
+        connectedAt: Math.min(existing.connectedAt, user.connectedAt),
+      });
+    }
+  }
+  return Array.from(byId.values()).sort((a, b) => b.connectedAt - a.connectedAt);
+}
+
+function broadcastOnlineUsers() {
+  const users = getOnlineUsersList();
+  const payload = JSON.stringify({ type: 'online_users_updated', users });
+  const notified = new Set<WebSocket>();
+  for (const ws of presenceSockets.keys()) {
+    if (ws.readyState === WebSocket.OPEN && ws.bufferedAmount < 2 * 1024 * 1024) {
+      try {
+        ws.send(payload);
+        notified.add(ws);
+      } catch {}
+    }
+  }
+  for (const ws of clientSockets.keys()) {
+    if (!notified.has(ws) && ws.readyState === WebSocket.OPEN && ws.bufferedAmount < 2 * 1024 * 1024) {
+      try {
+        ws.send(payload);
+      } catch {}
+    }
+  }
+}
+
+function addSocketToRoom(roomId: string, ws: WebSocket) {
+  let set = roomSockets.get(roomId);
+  if (!set) {
+    set = new Set<WebSocket>();
+    roomSockets.set(roomId, set);
+  }
+  set.add(ws);
+}
+
+function removeSocketFromRoom(roomId: string, ws: WebSocket) {
+  const set = roomSockets.get(roomId);
+  if (set) {
+    set.delete(ws);
+    if (set.size === 0) {
+      roomSockets.delete(roomId);
+    }
+  }
+}
+
 const ROOMS_CACHE_FILE = path.join(process.cwd(), '.rooms_cache.json');
 
-function saveRoomsToDisk() {
+// Debounced, non-blocking asynchronous disk persistence so rapid messages from 50+ users execute in 0ms with zero event-loop stalls
+let saveDiskTimer: NodeJS.Timeout | null = null;
+let isDiskWriting = false;
+let queuedDiskWrite = false;
+
+async function performDiskSave() {
+  if (isDiskWriting) {
+    queuedDiskWrite = true;
+    return;
+  }
+  isDiskWriting = true;
   try {
     const list = Array.from(rooms.values());
-    fs.writeFileSync(ROOMS_CACHE_FILE, JSON.stringify(list, null, 2), 'utf-8');
+    const json = JSON.stringify(list); // unformatted for maximum write throughput and minimal disk footprint
+    await fs.promises.writeFile(ROOMS_CACHE_FILE, json, 'utf-8');
   } catch (err) {
-    console.error('Failed to save rooms to cache:', err);
+    console.error('[Storage] Failed to save rooms to disk cache:', err);
+  } finally {
+    isDiskWriting = false;
+    if (queuedDiskWrite) {
+      queuedDiskWrite = false;
+      scheduleSaveRoomsToDisk();
+    }
   }
+}
+
+function scheduleSaveRoomsToDisk() {
+  if (saveDiskTimer) return;
+  saveDiskTimer = setTimeout(() => {
+    saveDiskTimer = null;
+    performDiskSave();
+  }, 1000);
 }
 
 function loadRoomsFromDisk() {
@@ -35,7 +126,7 @@ function loadRoomsFromDisk() {
       const list: Room[] = JSON.parse(data);
       const now = Date.now();
       for (const r of list) {
-        if (!r.isBurned && (!r.expiresAt || r.expiresAt > now)) {
+        if (!r.isBurned && (!r.expiresAt || r.expiresAt > now) && r.id !== 'room_0249be' && r.participants && r.participants.length > 0) {
           if (!r.code) {
             r.code = getUniqueRoomCode();
           }
@@ -76,7 +167,6 @@ interface ActivityEvent {
 
 const visitors = new Map<string, VisitorSession>();
 const activityEvents: ActivityEvent[] = [];
-const adminOtps = new Map<string, { otp: string; expiresAt: number; attempts: number }>();
 const adminSessions = new Set<string>();
 
 function logActivity(
@@ -165,15 +255,121 @@ function generateRoomId(): string {
   return crypto.randomBytes(16).toString('base64url');
 }
 
-// Broadcast to all clients in a specific room
+// Broadcast to all clients in a specific room (O(room_participants) complexity, isolated per room)
 function broadcastToRoom(roomId: string, message: WSMessage, excludeSocket?: WebSocket) {
+  const sockets = roomSockets.get(roomId);
+  if (!sockets || sockets.size === 0) return;
+
   const payload = JSON.stringify(message);
-  for (const [ws, client] of clientSockets.entries()) {
-    if (client.roomId === roomId && ws.readyState === WebSocket.OPEN && ws !== excludeSocket) {
+  for (const ws of sockets) {
+    if (ws !== excludeSocket && ws.readyState === WebSocket.OPEN) {
+      // Protect against slow mobile connections choking other peers
+      if (ws.bufferedAmount < 4 * 1024 * 1024) {
+        try {
+          ws.send(payload);
+        } catch (err) {
+          console.error('Error broadcasting to client:', err);
+        }
+      }
+    }
+  }
+}
+
+// Check if a user is the main room creator/host
+function isUserMainHost(room: Room, participantId?: string, hostSecret?: string): boolean {
+  if (hostSecret && hostSecret === room.hostSecret) return true;
+  if (participantId && participantId === room.hostId) return true;
+  return false;
+}
+
+// Check if a user is either the main host or an added co-host/admin
+function isUserHost(room: Room, participantId?: string, hostSecret?: string): boolean {
+  if (isUserMainHost(room, participantId, hostSecret)) return true;
+  if (participantId && room.coHostIds?.includes(participantId)) return true;
+  return false;
+}
+
+// Redact private chat messages into dotted lines for non-members of the private sub-room
+function maskMessageForViewer(msg: ChatMessage, viewerId?: string): ChatMessage {
+  if (!msg.isPrivate) return msg;
+  const isAuthorized = Boolean(
+    viewerId &&
+      (viewerId === msg.senderId || (msg.privateMemberIds && msg.privateMemberIds.includes(viewerId)))
+  );
+  if (isAuthorized) return msg;
+
+  const dotCount = msg.text ? Math.max(15, Math.min(32, msg.text.length)) : 19;
+  return {
+    id: msg.id,
+    roomId: msg.roomId,
+    senderId: msg.senderId,
+    senderName: msg.senderName,
+    isHost: msg.isHost,
+    text: '.'.repeat(dotCount),
+    timestamp: msg.timestamp,
+    expiresAt: msg.expiresAt,
+    isPrivate: true,
+    isMaskedPrivate: true,
+  };
+}
+
+// Build a safe room snapshot tailored for a specific viewer (strips hostSecret & masks private messages)
+function getSafeRoomForViewer(room: Room, viewerId?: string): Room {
+  const coHosts = Array.isArray(room.coHostIds) ? room.coHostIds : [];
+  const rawParticipants = Array.isArray(room.participants) ? room.participants : [];
+  const rawMessages = Array.isArray(room.messages) ? room.messages : [];
+  const participants = rawParticipants.map((p) => ({
+    ...p,
+    isHost: p.id === room.hostId || coHosts.includes(p.id),
+  }));
+  const messages = rawMessages.map((m) => maskMessageForViewer(m, viewerId));
+  return {
+    ...room,
+    hostSecret: undefined as unknown as string,
+    coHostIds: coHosts,
+    privateChat: room.privateChat || null,
+    isLocked: Boolean(room.isLocked),
+    participants,
+    messages,
+  };
+}
+
+// Broadcast tailored room_state to every connected socket in the room
+function broadcastRoomStatePerViewer(room: Room) {
+  const sockets = roomSockets.get(room.id);
+  if (!sockets || sockets.size === 0) return;
+
+  for (const ws of sockets) {
+    if (ws.readyState === WebSocket.OPEN && ws.bufferedAmount < 4 * 1024 * 1024) {
+      const info = clientSockets.get(ws);
+      const safeRoom = getSafeRoomForViewer(room, info?.participantId);
       try {
-        ws.send(payload);
+        ws.send(JSON.stringify({ type: 'room_state', room: safeRoom }));
       } catch (err) {
-        console.error('Error broadcasting to client:', err);
+        console.error('Error broadcasting room_state to client:', err);
+      }
+    }
+  }
+}
+
+// Broadcast a chat message with server-authoritative masking for private messages
+function broadcastChatMessagePerViewer(roomId: string, message: ChatMessage) {
+  const sockets = roomSockets.get(roomId);
+  if (!sockets || sockets.size === 0) return;
+
+  if (!message.isPrivate) {
+    broadcastToRoom(roomId, { type: 'chat_message', roomId, message });
+    return;
+  }
+
+  for (const ws of sockets) {
+    if (ws.readyState === WebSocket.OPEN && ws.bufferedAmount < 4 * 1024 * 1024) {
+      const info = clientSockets.get(ws);
+      const tailoredMsg = maskMessageForViewer(message, info?.participantId);
+      try {
+        ws.send(JSON.stringify({ type: 'chat_message', roomId, message: tailoredMsg }));
+      } catch (err) {
+        console.error('Error broadcasting private chat message to client:', err);
       }
     }
   }
@@ -181,9 +377,13 @@ function broadcastToRoom(roomId: string, message: WSMessage, excludeSocket?: Web
 
 // Broadcast exclusively to host socket(s) in a specific room
 function broadcastToHostOnly(roomId: string, message: WSMessage) {
+  const sockets = roomSockets.get(roomId);
+  if (!sockets || sockets.size === 0) return;
+
   const payload = JSON.stringify(message);
-  for (const [ws, client] of clientSockets.entries()) {
-    if (client.roomId === roomId && client.isHost && ws.readyState === WebSocket.OPEN) {
+  for (const ws of sockets) {
+    const client = clientSockets.get(ws);
+    if (client && client.isHost && ws.readyState === WebSocket.OPEN) {
       try {
         ws.send(payload);
       } catch (err) {
@@ -205,18 +405,20 @@ function destroyRoom(roomId: string, reason: string = 'Room burned by host') {
     reason,
   });
 
-  // Disconnect clients in this room
-  for (const [ws, client] of clientSockets.entries()) {
-    if (client.roomId === roomId) {
+  // Disconnect clients in this room and clean up indexes
+  const sockets = roomSockets.get(roomId);
+  if (sockets) {
+    for (const ws of sockets) {
       try {
         ws.close(1000, reason);
       } catch {}
       clientSockets.delete(ws);
     }
+    roomSockets.delete(roomId);
   }
 
   rooms.delete(roomId);
-  saveRoomsToDisk();
+  scheduleSaveRoomsToDisk();
   logActivity('room_burned', 'Room Disintegrated', reason, 'desktop', room.id, room.name, room.hostName, `/room/${room.id}`);
   console.log(`[Room Disintegrated] ${roomId}: ${reason}`);
 }
@@ -235,7 +437,7 @@ setInterval(() => {
 
 // Telemetry Ping (heartbeat & visitor session recording)
 app.post('/api/analytics/ping', (req, res) => {
-  const { visitorId, isMobile } = req.body;
+  const { visitorId, isMobile } = req.body || {};
   const ip = (req.headers['x-forwarded-for'] as string) || req.socket.remoteAddress || '127.0.0.1';
   const vId = visitorId || ip;
   const now = Date.now();
@@ -272,8 +474,8 @@ let isTelemetryReset = false;
 
 // Admin Login with Password (admin1234)
 app.post('/api/admin/login', (req, res) => {
-  const { password } = req.body;
-  if (!password || password.trim() !== 'admin1234') {
+  const { password } = req.body || {};
+  if (!password || typeof password !== 'string' || password.trim() !== 'admin1234') {
     return res.status(401).json({ error: 'Incorrect password. Clearance denied.' });
   }
 
@@ -483,7 +685,6 @@ app.get('/api/admin/stats', (req, res) => {
   ];
 
   // Device Split
-  const totalDev = Math.max(1, desktopCount + mobileCount || 4);
   const finalDesktop = desktopCount || 1;
   const finalMobile = mobileCount || 3;
 
@@ -496,17 +697,6 @@ app.get('/api/admin/stats', (req, res) => {
     active: !r.isBurned,
     roomLink: `/room/${r.id}`,
   }));
-
-  if (topRoomsList.length === 0 && !isTelemetryReset) {
-    topRoomsList.push({
-      id: 'cyber-mesh-01',
-      name: 'Cyber Crypt Alpha',
-      hostName: 'Kuppala Divya Teja',
-      visits: 4,
-      active: true,
-      roomLink: '/room/cyber-mesh-01',
-    });
-  }
 
   // Ensure rich historical activity events across Today, Yesterday, 1 Week, 2 Weeks, 1 Month
   if (!isTelemetryReset && activityEvents.length < 5) {
@@ -579,9 +769,9 @@ app.post('/api/admin/reset-data', (req, res) => {
 
 // Create Room
 app.post('/api/rooms', (req, res) => {
-  const { hostName, roomName, timer = 'none', openToJoin = false, liveVoiceEnabled = false, requestedCode } = req.body;
+  const { hostName, roomName, timer = 'none', openToJoin = false, liveVoiceEnabled = false, requestedCode, hostAvatar } = req.body || {};
 
-  if (!hostName || !hostName.trim()) {
+  if (!hostName || typeof hostName !== 'string' || !hostName.trim()) {
     return res.status(400).json({ error: 'Host name is required' });
   }
 
@@ -599,6 +789,7 @@ app.post('/api/rooms', (req, res) => {
   const hostSecret = crypto.randomBytes(24).toString('hex');
   const createdAt = Date.now();
   const expiresAt = getExpiryTimestamp(timer);
+  const cleanHostAvatar = typeof hostAvatar === 'string' && hostAvatar.trim() ? hostAvatar.trim().slice(0, 40) : undefined;
 
   const initialHost: Participant = {
     id: hostId,
@@ -606,6 +797,7 @@ app.post('/api/rooms', (req, res) => {
     isHost: true,
     joinedAt: createdAt,
     lastActive: createdAt,
+    avatar: cleanHostAvatar,
     isMuted: false,
     isSpeaking: false,
   };
@@ -617,6 +809,9 @@ app.post('/api/rooms', (req, res) => {
     hostId,
     hostName: hostName.trim(),
     hostSecret,
+    coHostIds: [],
+    privateChat: null,
+    isLocked: false,
     timer: timer as SelfDestructDuration,
     openToJoin: Boolean(openToJoin),
     liveVoiceEnabled: Boolean(liveVoiceEnabled),
@@ -628,7 +823,7 @@ app.post('/api/rooms', (req, res) => {
   };
 
   rooms.set(roomId, newRoom);
-  saveRoomsToDisk();
+  scheduleSaveRoomsToDisk();
   logActivity('room_created', 'Room Initialized', `Host '${newRoom.hostName}' launched '${newRoom.name}' [Code: ${roomCode}]`, 'desktop', newRoom.id, newRoom.name, newRoom.hostName, `/room/${newRoom.id}`);
 
   // Set auto-timer if enabled
@@ -650,24 +845,44 @@ app.post('/api/rooms', (req, res) => {
       id: newRoom.id,
       code: newRoom.code,
       name: newRoom.name,
+      hostId: newRoom.hostId,
       hostName: newRoom.hostName,
+      coHostIds: [],
+      privateChat: null,
+      isLocked: false,
       timer: newRoom.timer,
       openToJoin: newRoom.openToJoin,
       liveVoiceEnabled: newRoom.liveVoiceEnabled,
       createdAt: newRoom.createdAt,
       expiresAt: newRoom.expiresAt,
+      participants: newRoom.participants,
+      messages: newRoom.messages,
     },
   });
 });
 
-// List All Currently Active Live Rooms
-app.get('/api/rooms/open', (req, res) => {
+// List strictly real currently online users
+app.get('/api/online-users', (_req, res) => {
+  res.setHeader('Cache-Control', 'no-cache, no-store, must-revalidate');
+  res.json({ users: getOnlineUsersList() });
+});
+
+// List All Currently Active Live Rooms (Strictly real live channels with active participants)
+app.get('/api/rooms/open', (_req, res) => {
   res.setHeader('Cache-Control', 'no-cache, no-store, must-revalidate');
   const liveRooms = [];
   const now = Date.now();
   for (const room of rooms.values()) {
     // Only return currently active rooms that have not expired or burned
-    if (!room.isBurned && (!room.expiresAt || room.expiresAt > now)) {
+    const activeSockets = roomSockets.get(room.id)?.size || 0;
+    const participantCount = Math.max(room.participants ? room.participants.length : 0, activeSockets);
+
+    if (
+      !room.isBurned &&
+      (!room.expiresAt || room.expiresAt > now) &&
+      participantCount > 0 &&
+      room.id !== 'room_0249be'
+    ) {
       liveRooms.push({
         id: room.id,
         code: room.code,
@@ -677,7 +892,7 @@ app.get('/api/rooms/open', (req, res) => {
         openToJoin: true,
         liveVoiceEnabled: room.liveVoiceEnabled,
         createdAt: room.createdAt,
-        participantCount: room.participants.length,
+        participantCount,
       });
     }
   }
@@ -712,7 +927,7 @@ app.get('/api/rooms/code/:code', (req, res) => {
       return res.json({
         roomId: r.id,
         code: r.code,
-        room: { ...r, hostSecret: undefined },
+        room: getSafeRoomForViewer(r),
       });
     }
   }
@@ -734,7 +949,7 @@ app.get('/api/rooms/code/:code', (req, res) => {
             return res.json({
               roomId: r.id,
               code: r.code,
-              room: { ...r, hostSecret: undefined },
+              room: getSafeRoomForViewer(r),
             });
           }
         }
@@ -778,18 +993,18 @@ app.get('/api/rooms/:roomId', (req, res) => {
     return res.status(404).json({ error: 'This monolith has expired and dissolved.' });
   }
 
-  // Strip hostSecret
-  const safeRoom = {
-    ...room,
-    hostSecret: undefined,
-  };
+  // Strip hostSecret and mask private messages for viewer
+  res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate, proxy-revalidate');
+  res.setHeader('Pragma', 'no-cache');
+  const viewerId = (typeof req.query.pid === 'string' && req.query.pid) || (typeof req.headers['x-participant-id'] === 'string' ? req.headers['x-participant-id'] : undefined);
+  const safeRoom = getSafeRoomForViewer(room, viewerId);
   res.json(safeRoom);
 });
 
 // Host Burn Room
 app.post('/api/rooms/:roomId/burn', (req, res) => {
   const { roomId } = req.params;
-  const { hostSecret } = req.body;
+  const { hostSecret } = req.body || {};
   const room = rooms.get(roomId);
 
   if (!room) {
@@ -807,7 +1022,7 @@ app.post('/api/rooms/:roomId/burn', (req, res) => {
 // Toggle Open to Join status
 app.post('/api/rooms/:roomId/toggle-open', (req, res) => {
   const { roomId } = req.params;
-  const { hostSecret, openToJoin } = req.body;
+  const { hostSecret, openToJoin } = req.body || {};
   const room = rooms.get(roomId);
 
   if (!room || room.isBurned) {
@@ -819,19 +1034,86 @@ app.post('/api/rooms/:roomId/toggle-open', (req, res) => {
   }
 
   room.openToJoin = Boolean(openToJoin);
-  const safeRoom = { ...room, hostSecret: undefined };
-  broadcastToRoom(roomId, { type: 'room_state', room: safeRoom as Room });
+  scheduleSaveRoomsToDisk();
+  broadcastRoomStatePerViewer(room);
   res.json({ success: true, openToJoin: room.openToJoin });
+});
+
+// Host-Only Toggle Room Lock (REST authoritative endpoint matching WS toggle_room_lock)
+app.post('/api/rooms/:roomId/toggle-lock', (req, res) => {
+  const { roomId } = req.params;
+  const { isLocked, requesterId, hostSecret } = req.body || {};
+  const room = rooms.get(roomId);
+
+  if (!room || room.isBurned) {
+    return res.status(404).json({ error: 'Room not found' });
+  }
+
+  if (!isUserHost(room, requesterId, hostSecret)) {
+    return res.status(403).json({ error: 'Unauthorized: Only the room host can lock or unlock this room' });
+  }
+
+  room.isLocked = Boolean(isLocked);
+  scheduleSaveRoomsToDisk();
+  broadcastRoomStatePerViewer(room);
+  res.setHeader('Cache-Control', 'no-store');
+  res.json({
+    success: true,
+    isLocked: room.isLocked,
+    room: getSafeRoomForViewer(room, requesterId),
+  });
+});
+
+// Update Member Profile Avatar (REST authoritative endpoint matching WS update_avatar)
+app.post('/api/rooms/:roomId/avatar', (req, res) => {
+  const { roomId } = req.params;
+  const { participantId, avatar } = req.body || {};
+  const room = rooms.get(roomId);
+
+  if (!room || room.isBurned) {
+    return res.status(404).json({ error: 'Room not found' });
+  }
+  if (!participantId || typeof participantId !== 'string') {
+    return res.status(400).json({ error: 'Participant ID is required' });
+  }
+
+  const target = room.participants.find((p) => p.id === participantId);
+  if (!target) {
+    return res.status(404).json({ error: 'Participant not found in room' });
+  }
+
+  const cleanAvatar = typeof avatar === 'string' && avatar.trim() ? avatar.trim().slice(0, 40) : undefined;
+  target.avatar = cleanAvatar;
+  target.lastActive = Date.now();
+
+  for (const msg of room.messages) {
+    if (msg.senderId === participantId) {
+      msg.senderAvatar = cleanAvatar;
+    }
+  }
+
+  scheduleSaveRoomsToDisk();
+  broadcastRoomStatePerViewer(room);
+  res.setHeader('Cache-Control', 'no-store');
+  res.json({
+    success: true,
+    avatar: cleanAvatar || '',
+    room: getSafeRoomForViewer(room, participantId),
+  });
 });
 
 // Guest Request to Join Room (Clearance Request for Host)
 app.post('/api/rooms/:roomId/join-request', (req, res) => {
   const { roomId } = req.params;
-  const { guestName, guestId } = req.body;
+  const { guestName } = req.body || {};
   const room = rooms.get(roomId);
 
   if (!room || room.isBurned) {
     return res.status(404).json({ error: 'Monolith is unavailable or has expired' });
+  }
+
+  if (room.isLocked) {
+    return res.status(403).json({ error: 'This room is locked by the host.' });
   }
 
   const requestId = crypto.randomUUID();
@@ -884,14 +1166,14 @@ app.get('/api/rooms/:roomId/join-request-status/:requestId', (req, res) => {
 // Host Resolves Join Request (Approve / Reject)
 app.post('/api/rooms/:roomId/resolve-request', (req, res) => {
   const { roomId } = req.params;
-  const { requestId, approved, hostSecret } = req.body;
+  const { requestId, approved, hostSecret, requesterId } = req.body || {};
   const room = rooms.get(roomId);
 
   if (!room || room.isBurned) {
     return res.status(404).json({ error: 'Room not found' });
   }
 
-  if (room.hostSecret !== hostSecret) {
+  if (!isUserHost(room, requesterId, hostSecret)) {
     return res.status(403).json({ error: 'Unauthorized: Only host can grant clearance' });
   }
 
@@ -920,7 +1202,7 @@ app.post('/api/rooms/:roomId/resolve-request', (req, res) => {
 // Join Room Participant Registration Endpoint
 app.post('/api/rooms/:roomId/join', (req, res) => {
   const { roomId } = req.params;
-  const { participantId, participantName, isHost } = req.body;
+  const { participantId, participantName, isHost, avatar } = req.body || {};
   const room = rooms.get(roomId);
 
   if (!room || room.isBurned) {
@@ -942,14 +1224,26 @@ app.post('/api/rooms/:roomId/join', (req, res) => {
   }
 
   const existingIdx = room.participants.findIndex((p) => p.id === pId);
+  const existing = existingIdx !== -1 ? room.participants[existingIdx] : null;
+
+  // Enforce host room lock: outsiders cannot join while locked unless already a member/host
+  if (room.isLocked && !existing && !isHost && pId !== room.hostId && !room.coHostIds?.includes(pId)) {
+    return res.status(403).json({ error: 'This room is locked by the host. New invites and joins are disabled.' });
+  }
+  const cleanAvatar =
+    typeof avatar === 'string' && avatar.trim()
+      ? avatar.trim().slice(0, 40)
+      : existing?.avatar;
+
   const participant: Participant = {
     id: pId,
     name: pName,
-    isHost: Boolean(isHost || pId === room.hostId),
-    joinedAt: Date.now(),
+    isHost: Boolean(isHost || pId === room.hostId || room.coHostIds?.includes(pId)),
+    joinedAt: existing ? existing.joinedAt : Date.now(),
     lastActive: Date.now(),
-    isMuted: false,
-    isSpeaking: false,
+    avatar: cleanAvatar,
+    isMuted: existing ? existing.isMuted : false,
+    isSpeaking: existing ? existing.isSpeaking : false,
   };
 
   if (existingIdx !== -1) {
@@ -959,25 +1253,23 @@ app.post('/api/rooms/:roomId/join', (req, res) => {
     logActivity('participant_joined', 'Guest Joined Room', `'${participant.name}' entered '${room.name}'`, 'desktop', room.id, room.name, room.hostName, `/room/${room.id}`);
   }
 
-  saveRoomsToDisk();
+  scheduleSaveRoomsToDisk();
 
-  // Broadcast participant joined event & updated room state
+  // Broadcast participant joined event to room clients
   broadcastToRoom(roomId, {
     type: 'participant_joined',
     roomId,
     participant,
   });
 
-  const safeRoom = { ...room, hostSecret: undefined };
-  broadcastToRoom(roomId, { type: 'room_state', room: safeRoom as Room });
-
+  const safeRoom = getSafeRoomForViewer(room, pId);
   res.json({ success: true, participant, room: safeRoom });
 });
 
 // Post Chat Message REST endpoint (Dual Relay: fallback alongside WebSocket to ensure 100% delivery without delay)
 app.post('/api/rooms/:roomId/messages', (req, res) => {
   const { roomId } = req.params;
-  const { message } = req.body;
+  const { message } = req.body || {};
   const room = rooms.get(roomId);
 
   if (!room || room.isBurned) {
@@ -986,9 +1278,14 @@ app.post('/api/rooms/:roomId/messages', (req, res) => {
 
   if (message && message.id) {
     if (!room.messages.some((m) => m.id === message.id)) {
-      room.messages.push(message);
-      saveRoomsToDisk();
-      broadcastToRoom(roomId, { type: 'chat_message', roomId, message });
+      const sanitizedMsg: ChatMessage = { ...message };
+      // Authoritatively attach private session memberIds if sender is currently in active private chat
+      if (sanitizedMsg.isPrivate && room.privateChat?.active && room.privateChat.memberIds.includes(sanitizedMsg.senderId)) {
+        sanitizedMsg.privateMemberIds = Array.from(new Set([...room.privateChat.memberIds, sanitizedMsg.senderId]));
+      }
+      room.messages.push(sanitizedMsg);
+      scheduleSaveRoomsToDisk();
+      broadcastChatMessagePerViewer(roomId, sanitizedMsg);
     }
   }
 
@@ -998,8 +1295,14 @@ app.post('/api/rooms/:roomId/messages', (req, res) => {
 // WebSocket Server for Real-Time Synchronization (dedicated path to prevent HMR or upgrade conflicts)
 const wss = new WebSocketServer({ server, path: '/ws', maxPayload: 50 * 1024 * 1024 });
 
+wss.on('error', (err) => {
+  console.error('[WebSocketServer] Error:', err);
+});
+
 wss.on('connection', (ws) => {
-  console.log('New WebSocket connection established');
+  ws.on('error', () => {
+    // Prevent uncaught socket errors on abrupt disconnects
+  });
 
   ws.on('message', (rawData) => {
     try {
@@ -1015,14 +1318,32 @@ wss.on('connection', (ws) => {
             return;
           }
 
-          // Check if participant is already listed
+          const isHost = isUserHost(room, participant.id, hostSecret);
+          const alreadyMember = room.participants.some((p) => p.id === participant.id);
+          if (room.isLocked && !isHost && !alreadyMember) {
+            ws.send(JSON.stringify({ type: 'error', message: 'This room is locked by the host.' }));
+            return;
+          }
+
+          // Register in socket tracking indexes
+          clientSockets.set(ws, { roomId, participantId: participant.id, isHost });
+          addSocketToRoom(roomId, ws);
+
+          // Update or add participant while preserving original joinedAt for accurate active duration
           const existingIdx = room.participants.findIndex((p) => p.id === participant.id);
           const isNewParticipant = existingIdx === -1;
-          const isHost = Boolean(hostSecret && hostSecret === room.hostSecret);
+
+          const existingAvatar = existingIdx !== -1 ? room.participants[existingIdx].avatar : undefined;
+          const incomingAvatar =
+            typeof participant.avatar === 'string' && participant.avatar.trim()
+              ? participant.avatar.trim().slice(0, 40)
+              : undefined;
 
           const updatedParticipant: Participant = {
             ...participant,
-            isHost: isHost || participant.isHost,
+            joinedAt: existingIdx !== -1 ? room.participants[existingIdx].joinedAt : (participant.joinedAt || Date.now()),
+            isHost,
+            avatar: incomingAvatar ?? existingAvatar,
             lastActive: Date.now(),
           };
 
@@ -1032,25 +1353,27 @@ wss.on('connection', (ws) => {
             room.participants.push(updatedParticipant);
           }
 
-          clientSockets.set(ws, { roomId, participantId: participant.id, isHost });
+          // Send tailored room state directly to THIS connecting client only
+          const safeRoom = getSafeRoomForViewer(room, participant.id);
+          try {
+            ws.send(JSON.stringify({ type: 'room_state', room: safeRoom }));
+          } catch {}
 
-          // Broadcast participant joined event to all clients
+          // Notify existing room members of new/reconnected participant
           if (isNewParticipant) {
             broadcastToRoom(roomId, {
               type: 'participant_joined',
               roomId,
               participant: updatedParticipant,
-            });
+            }, ws);
           }
-
-          // Send updated room state to all clients in the room
-          const safeRoom = { ...room, hostSecret: undefined };
-          broadcastToRoom(roomId, { type: 'room_state', room: safeRoom as Room });
           break;
         }
 
         case 'ping': {
-          ws.send(JSON.stringify({ type: 'pong', timestamp: Date.now() }));
+          if (ws.readyState === WebSocket.OPEN) {
+            ws.send(JSON.stringify({ type: 'pong', timestamp: Date.now() }));
+          }
           break;
         }
 
@@ -1059,13 +1382,26 @@ wss.on('connection', (ws) => {
           const room = rooms.get(roomId);
           if (!room || room.isBurned) return;
 
-          // Prevent duplicate messages
-          if (!room.messages.some((m) => m.id === message.id)) {
-            room.messages.push(message);
-            saveRoomsToDisk();
+          const sanitizedMsg: ChatMessage = { ...message };
+          // Server-authoritative private member list attachment
+          if (sanitizedMsg.isPrivate) {
+            if (room.privateChat?.active && room.privateChat.memberIds.includes(sanitizedMsg.senderId)) {
+              sanitizedMsg.privateMemberIds = Array.from(new Set([...room.privateChat.memberIds, sanitizedMsg.senderId]));
+            } else {
+              // If private chat is no longer active for sender, treat as general message
+              sanitizedMsg.isPrivate = false;
+              sanitizedMsg.privateMemberIds = undefined;
+            }
           }
 
-          broadcastToRoom(roomId, { type: 'chat_message', roomId, message });
+          // Prevent duplicate messages
+          if (!room.messages.some((m) => m.id === sanitizedMsg.id)) {
+            room.messages.push(sanitizedMsg);
+            scheduleSaveRoomsToDisk();
+          }
+
+          // Immediately broadcast to all room participants (masking private messages for non-members)
+          broadcastChatMessagePerViewer(roomId, sanitizedMsg);
           break;
         }
 
@@ -1083,6 +1419,7 @@ wss.on('connection', (ws) => {
             if (p) {
               p.isMuted = isMuted;
               p.isSpeaking = isSpeaking;
+              p.lastActive = Date.now();
             }
           }
           broadcastToRoom(roomId, { type: 'voice_state', roomId, participantId, isMuted, isSpeaking }, ws);
@@ -1091,13 +1428,50 @@ wss.on('connection', (ws) => {
 
         case 'voice_audio_chunk': {
           const { roomId, participantId, participantName, audioData, sampleRate, seq, timestamp } = data;
-          broadcastToRoom(roomId, { type: 'voice_audio_chunk', roomId, participantId, participantName, audioData, sampleRate, seq, timestamp }, ws);
+          const sockets = roomSockets.get(roomId);
+          if (sockets && sockets.size > 1) {
+            const payload = JSON.stringify({
+              type: 'voice_audio_chunk',
+              roomId,
+              participantId,
+              participantName,
+              audioData,
+              sampleRate,
+              seq,
+              timestamp,
+            });
+            for (const clientWs of sockets) {
+              if (clientWs !== ws && clientWs.readyState === WebSocket.OPEN) {
+                // Strict 512KB real-time audio buffer ceiling prevents voice lag accumulation on slow links
+                if (clientWs.bufferedAmount < 512 * 1024) {
+                  try {
+                    clientWs.send(payload);
+                  } catch {}
+                }
+              }
+            }
+          }
           break;
         }
 
         case 'webrtc_signal': {
           const { roomId, senderId, targetId, signal } = data;
-          broadcastToRoom(roomId, { type: 'webrtc_signal', roomId, senderId, targetId, signal }, ws);
+          if (targetId) {
+            const sockets = roomSockets.get(roomId);
+            if (sockets) {
+              const payload = JSON.stringify({ type: 'webrtc_signal', roomId, senderId, targetId, signal });
+              for (const clientWs of sockets) {
+                const info = clientSockets.get(clientWs);
+                if (clientWs !== ws && info && info.participantId === targetId && clientWs.readyState === WebSocket.OPEN) {
+                  try {
+                    clientWs.send(payload);
+                  } catch {}
+                }
+              }
+            }
+          } else {
+            broadcastToRoom(roomId, { type: 'webrtc_signal', roomId, senderId, targetId, signal }, ws);
+          }
           break;
         }
 
@@ -1106,9 +1480,200 @@ wss.on('connection', (ws) => {
           const room = rooms.get(roomId);
           if (room && room.hostSecret === hostSecret) {
             room.openToJoin = openToJoin;
-            const safeRoom = { ...room, hostSecret: undefined };
-            broadcastToRoom(roomId, { type: 'room_state', room: safeRoom as Room });
+            broadcastRoomStatePerViewer(room);
           }
+          break;
+        }
+
+        case 'add_host': {
+          const { roomId, targetId, requesterId, hostSecret } = data;
+          const room = rooms.get(roomId);
+          if (!room || room.isBurned) return;
+          if (!isUserHost(room, requesterId, hostSecret)) return;
+
+          const target = room.participants.find((p) => p.id === targetId);
+          if (!target) return;
+
+          if (!room.coHostIds) room.coHostIds = [];
+          if (targetId !== room.hostId && !room.coHostIds.includes(targetId)) {
+            room.coHostIds.push(targetId);
+          }
+          target.isHost = true;
+
+          // Upgrade target's active sockets to host privileges
+          const sockets = roomSockets.get(roomId);
+          if (sockets) {
+            for (const clientWs of sockets) {
+              const info = clientSockets.get(clientWs);
+              if (info && info.participantId === targetId) {
+                info.isHost = true;
+              }
+            }
+          }
+
+          scheduleSaveRoomsToDisk();
+          broadcastRoomStatePerViewer(room);
+          break;
+        }
+
+        case 'remove_host': {
+          const { roomId, targetId, requesterId, hostSecret } = data;
+          const room = rooms.get(roomId);
+          if (!room || room.isBurned) return;
+          // Only main room host can revoke co-host status, and main host can never be demoted
+          if (!isUserMainHost(room, requesterId, hostSecret)) return;
+          if (targetId === room.hostId) return;
+
+          if (room.coHostIds) {
+            room.coHostIds = room.coHostIds.filter((id) => id !== targetId);
+          }
+          const target = room.participants.find((p) => p.id === targetId);
+          if (target) {
+            target.isHost = false;
+          }
+
+          const sockets = roomSockets.get(roomId);
+          if (sockets) {
+            for (const clientWs of sockets) {
+              const info = clientSockets.get(clientWs);
+              if (info && info.participantId === targetId) {
+                info.isHost = false;
+              }
+            }
+          }
+
+          scheduleSaveRoomsToDisk();
+          broadcastRoomStatePerViewer(room);
+          break;
+        }
+
+        case 'kick_member': {
+          const { roomId, targetId, requesterId, hostSecret } = data;
+          const room = rooms.get(roomId);
+          if (!room || room.isBurned) return;
+          if (!isUserHost(room, requesterId, hostSecret)) return;
+
+          // Main host cannot be kicked, and nobody can kick themselves
+          if (targetId === room.hostId || targetId === requesterId) return;
+
+          // Co-hosts cannot kick other hosts; only main host can kick a co-host
+          const targetIsCoHost = Boolean(room.coHostIds?.includes(targetId));
+          if (targetIsCoHost && !isUserMainHost(room, requesterId, hostSecret)) return;
+
+          const target = room.participants.find((p) => p.id === targetId);
+          const targetName = target ? target.name : 'Peer';
+
+          room.participants = room.participants.filter((p) => p.id !== targetId);
+          if (room.coHostIds) {
+            room.coHostIds = room.coHostIds.filter((id) => id !== targetId);
+          }
+
+          // Remove kicked member from active private chat if present
+          let privateUpdated = false;
+          if (room.privateChat?.active && room.privateChat.memberIds.includes(targetId)) {
+            room.privateChat.memberIds = room.privateChat.memberIds.filter((id) => id !== targetId);
+            if (room.privateChat.memberIds.length < 2) {
+              room.privateChat = null;
+            }
+            privateUpdated = true;
+          }
+
+          // Notify and disconnect target's socket(s)
+          const sockets = roomSockets.get(roomId);
+          if (sockets) {
+            const kickPayload = JSON.stringify({
+              type: 'member_kicked',
+              roomId,
+              targetId,
+              targetName,
+              reason: 'You have been removed from this room by the host.',
+            });
+            for (const clientWs of Array.from(sockets)) {
+              const info = clientSockets.get(clientWs);
+              if (info && info.participantId === targetId) {
+                try {
+                  if (clientWs.readyState === WebSocket.OPEN) {
+                    clientWs.send(kickPayload);
+                  }
+                } catch {}
+                clientSockets.delete(clientWs);
+                removeSocketFromRoom(roomId, clientWs);
+                try {
+                  clientWs.close();
+                } catch {}
+              }
+            }
+          }
+
+          scheduleSaveRoomsToDisk();
+
+          broadcastToRoom(roomId, {
+            type: 'participant_left',
+            roomId,
+            participantId: targetId,
+            participantName: `${targetName} (kicked by host)`,
+          });
+          if (privateUpdated) {
+            broadcastToRoom(roomId, {
+              type: 'private_chat_updated',
+              roomId,
+              privateChat: room.privateChat || null,
+            });
+          }
+          broadcastRoomStatePerViewer(room);
+          break;
+        }
+
+        case 'start_private_chat': {
+          const { roomId, memberIds, requesterId, hostSecret } = data;
+          const room = rooms.get(roomId);
+          if (!room || room.isBurned) return;
+          if (!isUserHost(room, requesterId, hostSecret)) return;
+
+          const activeParticipantIds = new Set(room.participants.map((p) => p.id));
+          const validMembers = Array.from(
+            new Set([requesterId, ...(memberIds || []).filter((id) => activeParticipantIds.has(id))])
+          );
+
+          if (validMembers.length < 2) return;
+
+          const session: PrivateChatSession = {
+            active: true,
+            createdBy: requesterId,
+            memberIds: validMembers,
+            startedAt: Date.now(),
+          };
+          room.privateChat = session;
+          scheduleSaveRoomsToDisk();
+
+          broadcastToRoom(roomId, {
+            type: 'private_chat_updated',
+            roomId,
+            privateChat: session,
+          });
+          break;
+        }
+
+        case 'leave_private_chat': {
+          const { roomId, participantId, endForAll, hostSecret } = data;
+          const room = rooms.get(roomId);
+          if (!room || room.isBurned || !room.privateChat?.active) return;
+
+          if (endForAll && isUserHost(room, participantId, hostSecret)) {
+            room.privateChat = null;
+          } else {
+            room.privateChat.memberIds = room.privateChat.memberIds.filter((id) => id !== participantId);
+            if (room.privateChat.memberIds.length < 2) {
+              room.privateChat = null;
+            }
+          }
+
+          scheduleSaveRoomsToDisk();
+          broadcastToRoom(roomId, {
+            type: 'private_chat_updated',
+            roomId,
+            privateChat: room.privateChat || null,
+          });
           break;
         }
 
@@ -1119,6 +1684,128 @@ wss.on('connection', (ws) => {
           if (room.hostSecret === hostSecret) {
             destroyRoom(roomId, 'Host ignited the burn protocol. Disintegrating monolith.');
           }
+          break;
+        }
+
+        case 'presence_online': {
+          const { userId, userName, roomId } = data;
+          if (!userId) return;
+          const prev = presenceSockets.get(ws);
+          presenceSockets.set(ws, {
+            id: userId,
+            name: (userName && userName.trim()) || prev?.name || 'Guest',
+            status: roomId ? 'in_room' : 'home',
+            roomId: roomId || null,
+            connectedAt: prev?.connectedAt || Date.now(),
+          });
+          broadcastOnlineUsers();
+          break;
+        }
+
+        case 'toggle_room_lock': {
+          const { roomId, requesterId, isLocked, hostSecret } = data;
+          const room = rooms.get(roomId);
+          if (!room || room.isBurned) return;
+          // Strictly host-only control
+          if (!isUserHost(room, requesterId, hostSecret)) return;
+
+          room.isLocked = Boolean(isLocked);
+          scheduleSaveRoomsToDisk();
+          broadcastRoomStatePerViewer(room);
+          break;
+        }
+
+        case 'update_avatar': {
+          const { roomId, participantId, avatar } = data;
+          const room = rooms.get(roomId);
+          if (!room || room.isBurned || !participantId) return;
+
+          const target = room.participants.find((p) => p.id === participantId);
+          if (!target) return;
+
+          const cleanAvatar = typeof avatar === 'string' && avatar.trim() ? avatar.trim().slice(0, 40) : undefined;
+          target.avatar = cleanAvatar;
+          target.lastActive = Date.now();
+
+          for (const msg of room.messages) {
+            if (msg.senderId === participantId) {
+              msg.senderAvatar = cleanAvatar;
+            }
+          }
+
+          scheduleSaveRoomsToDisk();
+          broadcastRoomStatePerViewer(room);
+          break;
+        }
+
+        case 'invite_user': {
+          const { roomId, inviterId, inviterName, targetUserId } = data;
+          const room = rooms.get(roomId);
+          if (!room || room.isBurned) {
+            try {
+              ws.send(JSON.stringify({ type: 'invite_result', success: false, targetUserId, message: 'Room is no longer active.' }));
+            } catch {}
+            return;
+          }
+
+          // Inviter must be in the room
+          const isMember = room.participants.some((p) => p.id === inviterId);
+          if (!isMember) {
+            try {
+              ws.send(JSON.stringify({ type: 'invite_result', success: false, targetUserId, message: 'Only room members can send invites.' }));
+            } catch {}
+            return;
+          }
+
+          // Enforce room lock: nobody can invite outside users while room is locked
+          if (room.isLocked) {
+            try {
+              ws.send(JSON.stringify({
+                type: 'invite_result',
+                success: false,
+                targetUserId,
+                message: 'Room is locked by the host. Invites are disabled until unlocked.',
+              }));
+            } catch {}
+            return;
+          }
+
+          if (room.participants.some((p) => p.id === targetUserId)) {
+            try {
+              ws.send(JSON.stringify({ type: 'invite_result', success: false, targetUserId, message: 'User is already in this room.' }));
+            } catch {}
+            return;
+          }
+
+          const invite: RoomInvite = {
+            inviteId: crypto.randomUUID(),
+            roomId: room.id,
+            roomName: room.name,
+            roomCode: room.code,
+            inviterId,
+            inviterName: inviterName || 'Peer',
+            timestamp: Date.now(),
+          };
+
+          let delivered = false;
+          const invitePayload = JSON.stringify({ type: 'room_invite_received', invite });
+          for (const [targetWs, user] of presenceSockets.entries()) {
+            if (user.id === targetUserId && targetWs.readyState === WebSocket.OPEN) {
+              try {
+                targetWs.send(invitePayload);
+                delivered = true;
+              } catch {}
+            }
+          }
+
+          try {
+            ws.send(JSON.stringify({
+              type: 'invite_result',
+              success: delivered,
+              targetUserId,
+              message: delivered ? 'Invite sent' : 'User is no longer online.',
+            }));
+          } catch {}
           break;
         }
 
@@ -1142,12 +1829,18 @@ wss.on('connection', (ws) => {
   });
 
   ws.on('close', () => {
+    if (presenceSockets.has(ws)) {
+      presenceSockets.delete(ws);
+      broadcastOnlineUsers();
+    }
+
     const client = clientSockets.get(ws);
     if (client) {
       const { roomId, participantId } = client;
       clientSockets.delete(ws);
+      removeSocketFromRoom(roomId, ws);
 
-      // Check after 5 seconds if participant reconnected (e.g. browser refresh or network hop)
+      // Check after 4 seconds if participant reconnected (e.g. browser refresh or network switch)
       setTimeout(() => {
         let hasActiveSocket = false;
         for (const c of clientSockets.values()) {
@@ -1163,21 +1856,68 @@ wss.on('connection', (ws) => {
             const leavingParticipant = room.participants.find((p) => p.id === participantId);
             const leavingName = leavingParticipant ? leavingParticipant.name : 'Peer';
 
+            // Remove from room participants
+            room.participants = room.participants.filter((p) => p.id !== participantId);
+
+            // Also clean up active private chat if disconnecting participant was in it
+            if (room.privateChat?.active && room.privateChat.memberIds.includes(participantId)) {
+              room.privateChat.memberIds = room.privateChat.memberIds.filter((id) => id !== participantId);
+              if (room.privateChat.memberIds.length < 2) {
+                room.privateChat = null;
+              }
+              broadcastToRoom(roomId, {
+                type: 'private_chat_updated',
+                roomId,
+                privateChat: room.privateChat || null,
+              });
+            }
+
+            scheduleSaveRoomsToDisk();
+
             broadcastToRoom(roomId, {
               type: 'participant_left',
               roomId,
               participantId,
               participantName: leavingName,
             });
-
-            const safeRoom = { ...room, hostSecret: undefined };
-            broadcastToRoom(roomId, { type: 'room_state', room: safeRoom as Room });
           }
         }
-      }, 5000);
+      }, 4000);
     }
   });
 });
+
+// Server-side keepalive heartbeat interval (pings open sockets every 20 seconds to prevent idle disconnects through proxies/Cloud Run/Render)
+setInterval(() => {
+  for (const [ws, info] of clientSockets.entries()) {
+    if (ws.readyState === WebSocket.OPEN) {
+      try {
+        ws.ping();
+      } catch {
+        ws.terminate();
+        clientSockets.delete(ws);
+        removeSocketFromRoom(info.roomId, ws);
+      }
+    } else if (ws.readyState === WebSocket.CLOSED || ws.readyState === WebSocket.CLOSING) {
+      clientSockets.delete(ws);
+      removeSocketFromRoom(info.roomId, ws);
+    }
+  }
+  for (const [ws] of presenceSockets.entries()) {
+    if (ws.readyState === WebSocket.OPEN) {
+      try {
+        ws.ping();
+      } catch {
+        ws.terminate();
+        presenceSockets.delete(ws);
+        broadcastOnlineUsers();
+      }
+    } else if (ws.readyState === WebSocket.CLOSED || ws.readyState === WebSocket.CLOSING) {
+      presenceSockets.delete(ws);
+      broadcastOnlineUsers();
+    }
+  }
+}, 20000);
 
 // Vite & Static Asset Handling
 async function startServer() {
@@ -1193,7 +1933,7 @@ async function startServer() {
   } else {
     const distPath = path.join(process.cwd(), 'dist');
     app.use(express.static(distPath));
-    app.get('*', (req, res) => {
+    app.get('*', (_req, res) => {
       res.sendFile(path.join(distPath, 'index.html'));
     });
   }

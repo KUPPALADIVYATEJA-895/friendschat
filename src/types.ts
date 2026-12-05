@@ -14,6 +14,7 @@ export interface Participant {
   joinedAt: number;
   lastActive: number;
   avatarColor?: string;
+  avatar?: string;
   isMuted?: boolean;
   isSpeaking?: boolean;
 }
@@ -23,6 +24,7 @@ export interface ChatMessage {
   roomId: string;
   senderId: string;
   senderName: string;
+  senderAvatar?: string;
   isHost: boolean;
   text?: string;
   imageUrl?: string;
@@ -34,6 +36,16 @@ export interface ChatMessage {
   fileType?: string;
   timestamp: number;
   expiresAt?: number;
+  isPrivate?: boolean;
+  privateMemberIds?: string[];
+  isMaskedPrivate?: boolean;
+}
+
+export interface PrivateChatSession {
+  active: boolean;
+  createdBy: string;
+  memberIds: string[];
+  startedAt: number;
 }
 
 export interface JoinRequest {
@@ -44,6 +56,24 @@ export interface JoinRequest {
   status: 'pending' | 'approved' | 'rejected';
 }
 
+export interface OnlineUser {
+  id: string;
+  name: string;
+  status: 'home' | 'in_room';
+  roomId?: string | null;
+  connectedAt: number;
+}
+
+export interface RoomInvite {
+  inviteId: string;
+  roomId: string;
+  roomName: string;
+  roomCode?: string;
+  inviterId: string;
+  inviterName: string;
+  timestamp: number;
+}
+
 export interface Room {
   id: string;
   code?: string;
@@ -51,6 +81,9 @@ export interface Room {
   hostId: string;
   hostName: string;
   hostSecret: string;
+  coHostIds?: string[];
+  privateChat?: PrivateChatSession | null;
+  isLocked?: boolean;
   timer: SelfDestructDuration;
   openToJoin: boolean;
   liveVoiceEnabled: boolean;
@@ -134,12 +167,26 @@ export type WSMessage =
   | { type: 'join_request'; roomId: string; guestName: string; requestId: string }
   | { type: 'resolve_join_request'; roomId: string; requestId: string; approved: boolean; hostSecret: string }
   | { type: 'toggle_open_to_join'; roomId: string; openToJoin: boolean; hostSecret: string }
+  | { type: 'add_host'; roomId: string; targetId: string; requesterId: string; hostSecret?: string }
+  | { type: 'remove_host'; roomId: string; targetId: string; requesterId: string; hostSecret?: string }
+  | { type: 'kick_member'; roomId: string; targetId: string; requesterId: string; hostSecret?: string }
+  | { type: 'member_kicked'; roomId: string; targetId: string; targetName: string; reason: string }
+  | { type: 'start_private_chat'; roomId: string; memberIds: string[]; requesterId: string; hostSecret?: string }
+  | { type: 'leave_private_chat'; roomId: string; participantId: string; endForAll?: boolean; hostSecret?: string }
+  | { type: 'private_chat_updated'; roomId: string; privateChat: PrivateChatSession | null }
   | { type: 'participant_joined'; roomId: string; participant: Participant }
   | { type: 'participant_left'; roomId: string; participantId: string; participantName: string }
   | { type: 'room_state'; room: Room }
   | { type: 'room_burned'; roomId: string; reason: string }
   | { type: 'join_request_received'; request: JoinRequest }
   | { type: 'join_request_response'; requestId: string; approved: boolean; roomId: string }
+  | { type: 'presence_online'; userId: string; userName: string; roomId?: string | null }
+  | { type: 'online_users_updated'; users: OnlineUser[] }
+  | { type: 'invite_user'; roomId: string; inviterId: string; inviterName: string; targetUserId: string }
+  | { type: 'room_invite_received'; invite: RoomInvite }
+  | { type: 'invite_result'; success: boolean; targetUserId: string; message?: string }
+  | { type: 'toggle_room_lock'; roomId: string; requesterId: string; isLocked: boolean; hostSecret?: string }
+  | { type: 'update_avatar'; roomId: string; participantId: string; avatar: string }
   | { type: 'ping' }
   | { type: 'pong'; timestamp: number }
   | { type: 'error'; message: string };

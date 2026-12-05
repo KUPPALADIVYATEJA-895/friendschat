@@ -1,4 +1,4 @@
-import type { Room, RoomSummary, SelfDestructDuration, Participant, ChatMessage } from '../types.ts';
+import type { Room, RoomSummary, SelfDestructDuration, Participant, ChatMessage, OnlineUser } from '../types.ts';
 
 // Helper to calculate expiry time
 export function calculateExpiryTimestamp(timer: SelfDestructDuration): number | undefined {
@@ -50,6 +50,17 @@ async function parseJsonResponse<T>(res: Response): Promise<T | null> {
   }
 }
 
+function normalizeRoom(raw: Room): Room {
+  return {
+    ...raw,
+    participants: Array.isArray(raw.participants) ? raw.participants : [],
+    messages: Array.isArray(raw.messages) ? raw.messages : [],
+    coHostIds: Array.isArray(raw.coHostIds) ? raw.coHostIds : [],
+    privateChat: raw.privateChat ?? null,
+    isLocked: Boolean(raw.isLocked),
+  };
+}
+
 // Local Storage helpers for client-side resiliency (e.g. Vercel static deployment)
 const CLIENT_OPEN_ROOMS_KEY = 'fc_client_open_rooms';
 
@@ -73,7 +84,7 @@ function getLocalClientOpenRooms(): RoomSummary[] {
     const now = Date.now();
     return list.filter((r) => {
       const exp = calculateExpiryTimestamp(r.timer);
-      return !exp || exp > now;
+      return (!exp || exp > now) && r.id !== 'room_0249be' && r.participantCount > 0;
     });
   } catch {
     return [];
@@ -89,6 +100,7 @@ export const apiClient = {
     openToJoin: boolean;
     liveVoiceEnabled: boolean;
     requestedCode?: string;
+    hostAvatar?: string;
   }): Promise<{
     roomId: string;
     code: string;
@@ -106,21 +118,23 @@ export const apiClient = {
       const data = await parseJsonResponse<any>(res);
       if (data && data.roomId && data.room) {
         // Successfully created via backend server!
+        const normalizedRoom = normalizeRoom(data.room);
+        data.room = normalizedRoom;
         try {
-          localStorage.setItem(`fc_client_room_${data.roomId}`, JSON.stringify(data.room));
+          localStorage.setItem(`fc_client_room_${data.roomId}`, JSON.stringify(normalizedRoom));
           if (data.code) {
             localStorage.setItem(`fc_client_code_${data.code.toUpperCase()}`, data.roomId);
           }
           saveClientOpenRoom({
-            id: data.room.id,
-            code: data.room.code,
-            name: data.room.name,
-            hostName: data.room.hostName,
-            timer: data.room.timer,
-            openToJoin: data.room.openToJoin,
-            liveVoiceEnabled: data.room.liveVoiceEnabled,
-            createdAt: data.room.createdAt,
-            participantCount: 1,
+            id: normalizedRoom.id,
+            code: normalizedRoom.code,
+            name: normalizedRoom.name,
+            hostName: normalizedRoom.hostName,
+            timer: normalizedRoom.timer,
+            openToJoin: normalizedRoom.openToJoin,
+            liveVoiceEnabled: normalizedRoom.liveVoiceEnabled,
+            createdAt: normalizedRoom.createdAt,
+            participantCount: Math.max(1, normalizedRoom.participants.length),
           });
         } catch (e) {}
         return data;
@@ -144,6 +158,7 @@ export const apiClient = {
       isHost: true,
       joinedAt: createdAt,
       lastActive: createdAt,
+      avatar: formData.hostAvatar || undefined,
       isMuted: false,
       isSpeaking: false,
     };
@@ -192,12 +207,19 @@ export const apiClient = {
   },
 
   // Get Room by ID
-  async getRoom(roomId: string, searchParams?: URLSearchParams): Promise<Room | null> {
+  async getRoom(roomId: string, searchParams?: URLSearchParams, viewerId?: string): Promise<Room | null> {
     try {
-      const res = await fetch(`/api/rooms/${encodeURIComponent(roomId)}`);
+      const pidQuery = viewerId ? `?pid=${encodeURIComponent(viewerId)}` : '';
+      const res = await fetch(`/api/rooms/${encodeURIComponent(roomId)}${pidQuery}`, {
+        cache: 'no-store',
+      });
       const data = await parseJsonResponse<Room>(res);
       if (data && data.id) {
-        return data;
+        const normalized = normalizeRoom(data);
+        try {
+          localStorage.setItem(`fc_client_room_${roomId}`, JSON.stringify(normalized));
+        } catch {}
+        return normalized;
       }
     } catch (err) {
       console.warn('[ApiClient] Backend getRoom unavailable:', err);
@@ -208,7 +230,7 @@ export const apiClient = {
     try {
       const local = localStorage.getItem(`fc_client_room_${roomId}`);
       if (local) {
-        const parsed: Room = JSON.parse(local);
+        const parsed: Room = normalizeRoom(JSON.parse(local));
         if (!parsed.isBurned && (!parsed.expiresAt || parsed.expiresAt > Date.now())) {
           return parsed;
         }
@@ -253,7 +275,7 @@ export const apiClient = {
       const res = await fetch(`/api/rooms/code/${encodeURIComponent(cleanCode)}`);
       const data = await parseJsonResponse<any>(res);
       if (data && (data.room || data.id)) {
-        return data.room || data;
+        return normalizeRoom(data.room || data);
       }
     } catch (err) {
       console.warn('[ApiClient] Backend getRoomByCode unavailable:', err);
@@ -308,8 +330,25 @@ export const apiClient = {
     return getLocalClientOpenRooms();
   },
 
+  // Get Live Online Users (strictly real active connections)
+  async getOnlineUsers(): Promise<OnlineUser[]> {
+    try {
+      const res = await fetch('/api/online-users');
+      const data = await parseJsonResponse<{ users: OnlineUser[] }>(res);
+      if (data && Array.isArray(data.users)) {
+        return data.users;
+      }
+    } catch {}
+    return [];
+  },
+
   // Join Room
-  async joinRoom(roomId: string, participantName: string, participantId: string): Promise<{ success: boolean; room: Room }> {
+  async joinRoom(
+    roomId: string,
+    participantName: string,
+    participantId: string,
+    avatar?: string
+  ): Promise<{ success: boolean; room: Room }> {
     try {
       const res = await fetch(`/api/rooms/${encodeURIComponent(roomId)}/join`, {
         method: 'POST',
@@ -318,14 +357,23 @@ export const apiClient = {
           participantName,
           participantId,
           isHost: false,
+          avatar: avatar || undefined,
         }),
       });
 
+      if (res.status === 403) {
+        const errData = await res.json().catch(() => ({}));
+        throw new Error(errData.error || 'This room is locked by the host.');
+      }
+
       const data = await parseJsonResponse<any>(res);
       if (data && data.room) {
-        return data;
+        return { ...data, room: normalizeRoom(data.room) };
       }
-    } catch (err) {
+    } catch (err: any) {
+      if (err?.message && err.message.toLowerCase().includes('locked')) {
+        throw err;
+      }
       console.warn('[ApiClient] Backend joinRoom unavailable, joining client-side:', err);
     }
 
@@ -341,6 +389,7 @@ export const apiClient = {
       isHost: false,
       joinedAt: Date.now(),
       lastActive: Date.now(),
+      avatar: avatar || undefined,
     };
 
     if (!room.participants.some((p) => p.id === participantId)) {
@@ -365,6 +414,86 @@ export const apiClient = {
     } catch (err) {
       return false;
     }
+  },
+
+  // Toggle Room Lock (Host-Only REST persistence + localStorage sync)
+  async toggleRoomLock(
+    roomId: string,
+    isLocked: boolean,
+    requesterId: string,
+    hostSecret?: string
+  ): Promise<{ success: boolean; isLocked: boolean }> {
+    // Always sync local fallback copy immediately so localStorage never reverts lock state
+    try {
+      const raw = localStorage.getItem(`fc_client_room_${roomId}`);
+      if (raw) {
+        const parsed = JSON.parse(raw);
+        parsed.isLocked = Boolean(isLocked);
+        localStorage.setItem(`fc_client_room_${roomId}`, JSON.stringify(parsed));
+      }
+    } catch {}
+
+    try {
+      const res = await fetch(`/api/rooms/${encodeURIComponent(roomId)}/toggle-lock`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        cache: 'no-store',
+        body: JSON.stringify({
+          isLocked: Boolean(isLocked),
+          requesterId,
+          hostSecret: hostSecret || undefined,
+        }),
+      });
+      const data = await parseJsonResponse<{ success: boolean; isLocked: boolean }>(res);
+      if (data && data.success) {
+        return { success: true, isLocked: Boolean(data.isLocked) };
+      }
+    } catch (err) {
+      console.warn('[ApiClient] toggleRoomLock request failed:', err);
+    }
+
+    return { success: false, isLocked: Boolean(isLocked) };
+  },
+
+  // Update Participant Avatar (REST persistence + localStorage sync)
+  async updateAvatar(
+    roomId: string,
+    participantId: string,
+    avatar: string
+  ): Promise<{ success: boolean; avatar: string }> {
+    const cleanAvatar = avatar.trim();
+    try {
+      const raw = localStorage.getItem(`fc_client_room_${roomId}`);
+      if (raw) {
+        const parsed: Room = JSON.parse(raw);
+        if (Array.isArray(parsed.participants)) {
+          parsed.participants = parsed.participants.map((p) =>
+            p.id === participantId ? { ...p, avatar: cleanAvatar || undefined } : p
+          );
+        }
+        localStorage.setItem(`fc_client_room_${roomId}`, JSON.stringify(parsed));
+      }
+    } catch {}
+
+    try {
+      const res = await fetch(`/api/rooms/${encodeURIComponent(roomId)}/avatar`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        cache: 'no-store',
+        body: JSON.stringify({
+          participantId,
+          avatar: cleanAvatar,
+        }),
+      });
+      const data = await parseJsonResponse<{ success: boolean; avatar: string }>(res);
+      if (data && data.success) {
+        return { success: true, avatar: data.avatar || '' };
+      }
+    } catch (err) {
+      console.warn('[ApiClient] updateAvatar request failed:', err);
+    }
+
+    return { success: false, avatar: cleanAvatar };
   },
 
   // Burn / Dissolve Room

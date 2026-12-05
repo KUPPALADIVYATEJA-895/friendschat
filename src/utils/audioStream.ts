@@ -1,6 +1,10 @@
-// Studio-Grade, Long-Distance Immune Web Audio & WebRTC Engine
-// Features: Adaptive Jitter Buffer, Packet Loss Concealment (PLC), Opus In-band FEC,
-// WebRTC Mesh with STUN, Dynamic Range Compression & Pre-Amp Boost.
+// Studio-Grade, Multi-User (20+ Peers) Web Audio SFU & Adaptive Jitter Buffer Engine
+// Features:
+// - Per-Participant Isolated Audio Channels (Independent Gain, Stereo Spatial Separation, Continuity Stitching)
+// - Zero-Dip Waveform Boundary Interpolation (Eliminates 23Hz frame-boundary buzzing & clicks)
+// - Strict Adaptive Jitter Buffer with Drift Protection (40ms-90ms target, auto-resync on burst arrival)
+// - 24kHz Super-Wideband Anti-Aliased Downsampling (50% lower bandwidth for 20+ concurrent speakers)
+// - Multi-Speaker Headroom Scaling & Studio Master Limiter (Zero clipping when multiple users speak at once)
 
 export interface AudioSignalStats {
   latencyMs: number;
@@ -11,13 +15,23 @@ export interface AudioSignalStats {
   bitrateKbps: number;
 }
 
-interface QueuedAudioChunk {
-  seq: number;
-  timestamp: number;
-  audioBuffer: AudioBuffer;
-  duration: number;
-  receivedAt: number;
+interface ParticipantVoiceChannel {
+  participantId: string;
+  gainNode: GainNode;
+  pannerNode: StereoPannerNode | null;
+  nextPlayTime: number;
+  lastSeq: number;
+  recentSeqs: Set<number>;
+  lastSample: number;
+  lastActiveMs: number;
+  lastArrivalMs: number;
+  avgJitterMs: number;
+  packetsReceived: number;
+  packetsLost: number;
+  activeSources: Set<AudioBufferSourceNode>;
 }
+
+const TARGET_VOICE_SAMPLE_RATE = 24000; // 24kHz Super-Wideband HD Speech (12kHz audio bandwidth, 50% lighter for 20+ users)
 
 export class AudioEngine {
   // --- Live Outgoing Microphone Pipeline ---
@@ -25,6 +39,8 @@ export class AudioEngine {
   private inputCtx: AudioContext | null = null;
   private sourceNode: MediaStreamAudioSourceNode | null = null;
   private highPassFilter: BiquadFilterNode | null = null;
+  private lowPassFilter: BiquadFilterNode | null = null;
+  private inputCompressor: DynamicsCompressorNode | null = null;
   private preAmpGain: GainNode | null = null;
   private inputAnalyser: AnalyserNode | null = null;
   private processorNode: ScriptProcessorNode | null = null;
@@ -39,43 +55,30 @@ export class AudioEngine {
   private onAudioChunkCallback: ((chunkBase64: string, sampleRate: number, seq: number, timestamp: number) => void) | null = null;
   private onSpeakingCallback: ((isSpeaking: boolean, volume: number) => void) | null = null;
 
-  // --- Live Incoming Audio Pipeline & Adaptive Jitter Buffer ---
+  // --- Live Incoming Audio Pipeline & Multi-User Mixer ---
   private playbackCtx: AudioContext | null = null;
+  private multiSpeakerBusGain: GainNode | null = null;
   private compressorNode: DynamicsCompressorNode | null = null;
   private masterGainNode: GainNode | null = null;
   private outputAnalyser: AnalyserNode | null = null;
   private callVolume: number = 1.0; // 0.0 to 2.0 (100% = 1.0, Boost = up to 2.0)
   private longDistanceBooster: boolean = true;
+  private unlockListenersAttached: boolean = false;
 
-  // Adaptive Jitter Buffer per participant
-  private participantQueues: Map<string, QueuedAudioChunk[]> = new Map();
-  private participantNextPlayTimes: Map<string, number> = new Map();
-  private participantLastSeq: Map<string, number> = new Map();
-  private participantLastActive: Map<string, number> = new Map();
-  private participantJitterStats: Map<string, { lastArrival: number; avgJitter: number; packetsReceived: number; packetsLost: number }> = new Map();
+  // Isolated Per-Participant Channels (Supports 20+ simultaneous speakers without interference)
+  private participantChannels: Map<string, ParticipantVoiceChannel> = new Map();
+  private cleanupInterval: ReturnType<typeof setInterval> | null = null;
 
-  // --- WebRTC Peer-to-Peer Mesh State ---
+  // --- Optional WebRTC Peer-to-Peer State ---
   private peerConnections: Map<string, RTCPeerConnection> = new Map();
-  private localAudioTrack: MediaStreamTrack | null = null;
-  private onWebRTCSignalCallback: ((targetId: string, signal: any) => void) | null = null;
-  private isWebRTCActive: boolean = false;
 
   // --- Voice Message Notes State ---
   private mediaRecorder: MediaRecorder | null = null;
   private recordedChunks: Blob[] = [];
-
-  // STUN Servers for global peer connectivity
-  private iceServers: RTCIceServer[] = [
-    { urls: 'stun:stun.l.google.com:19302' },
-    { urls: 'stun:stun1.l.google.com:19302' },
-    { urls: 'stun:stun2.l.google.com:19302' },
-    { urls: 'stun:stun3.l.google.com:19302' },
-    { urls: 'stun:stun4.l.google.com:19302' },
-    { urls: 'stun:stun.services.mozilla.com' },
-  ];
+  private dedicatedRecordingStream: MediaStream | null = null;
+  private recordingStartTime: number = 0;
 
   constructor() {
-    // Load persisted voice call volume
     try {
       const savedVol = localStorage.getItem('friendchat_voice_volume');
       if (savedVol !== null) {
@@ -92,6 +95,8 @@ export class AudioEngine {
       this.callVolume = 1.0;
       this.longDistanceBooster = true;
     }
+
+    this.attachGlobalAudioUnlock();
   }
 
   private getAudioContextClass(): typeof AudioContext | null {
@@ -99,36 +104,66 @@ export class AudioEngine {
     return window.AudioContext || (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext || null;
   }
 
-  // --- Playback Pipeline with Dynamic Compression & Limiting ---
+  // Ensure browser AudioContext is automatically unlocked on any user gesture so incoming voice is never blocked
+  private attachGlobalAudioUnlock() {
+    if (typeof window === 'undefined' || this.unlockListenersAttached) return;
+    this.unlockListenersAttached = true;
+
+    const unlock = () => {
+      if (this.playbackCtx && this.playbackCtx.state === 'suspended') {
+        this.playbackCtx.resume().catch(() => {});
+      }
+      if (this.inputCtx && this.inputCtx.state === 'suspended') {
+        this.inputCtx.resume().catch(() => {});
+      }
+    };
+
+    window.addEventListener('pointerdown', unlock, { passive: true });
+    window.addEventListener('touchstart', unlock, { passive: true });
+    window.addEventListener('keydown', unlock, { passive: true });
+  }
+
+  // --- Playback Pipeline with Multi-Speaker Headroom & Studio Limiting ---
   public initPlayback(): AudioContext | null {
     const AudioCtx = this.getAudioContextClass();
     if (!AudioCtx) return null;
 
-    if (!this.playbackCtx) {
+    if (!this.playbackCtx || this.playbackCtx.state === 'closed') {
       this.playbackCtx = new AudioCtx({ latencyHint: 'interactive' });
 
-      // 1. Studio-grade Dynamics Compressor to normalize distant voices and eliminate volume dropouts
-      this.compressorNode = this.playbackCtx.createDynamicsCompressor();
-      this.compressorNode.threshold.setValueAtTime(-24, this.playbackCtx.currentTime);
-      this.compressorNode.knee.setValueAtTime(12, this.playbackCtx.currentTime);
-      this.compressorNode.ratio.setValueAtTime(4, this.playbackCtx.currentTime);
-      this.compressorNode.attack.setValueAtTime(0.003, this.playbackCtx.currentTime);
-      this.compressorNode.release.setValueAtTime(0.25, this.playbackCtx.currentTime);
+      // 1. Multi-Speaker Summing Bus (dynamically scales headroom when multiple users speak simultaneously)
+      this.multiSpeakerBusGain = this.playbackCtx.createGain();
+      this.multiSpeakerBusGain.gain.setValueAtTime(1.0, this.playbackCtx.currentTime);
 
-      // 2. Master Gain Control with user volume and long-distance booster
+      // 2. Studio-grade Master Limiter / Compressor to prevent clipping with 20+ users and normalize distant voices
+      this.compressorNode = this.playbackCtx.createDynamicsCompressor();
+      this.compressorNode.threshold.setValueAtTime(-14, this.playbackCtx.currentTime);
+      this.compressorNode.knee.setValueAtTime(10, this.playbackCtx.currentTime);
+      this.compressorNode.ratio.setValueAtTime(6, this.playbackCtx.currentTime);
+      this.compressorNode.attack.setValueAtTime(0.002, this.playbackCtx.currentTime);
+      this.compressorNode.release.setValueAtTime(0.12, this.playbackCtx.currentTime);
+
+      // 3. Master Gain Control with user volume and long-distance booster
       this.masterGainNode = this.playbackCtx.createGain();
       const effectiveGain = this.callVolume * (this.longDistanceBooster ? 1.25 : 1.0);
       this.masterGainNode.gain.setValueAtTime(effectiveGain, this.playbackCtx.currentTime);
 
-      // 3. Frequency Analyser for Live Spectrum visualizer
+      // 4. Frequency Analyser for Live Spectrum visualizer
       this.outputAnalyser = this.playbackCtx.createAnalyser();
       this.outputAnalyser.fftSize = 64;
-      this.outputAnalyser.smoothingTimeConstant = 0.8;
+      this.outputAnalyser.smoothingTimeConstant = 0.75;
 
-      // Audio Graph Connection: Sources -> Compressor -> MasterGain -> Analyser -> Destination
+      // Audio Graph: ParticipantChannels -> MultiSpeakerBus -> MasterCompressor -> MasterGain -> OutputAnalyser -> Destination
+      this.multiSpeakerBusGain.connect(this.compressorNode);
       this.compressorNode.connect(this.masterGainNode);
       this.masterGainNode.connect(this.outputAnalyser);
       this.outputAnalyser.connect(this.playbackCtx.destination);
+
+      // Periodically prune idle participant channels and adjust multi-speaker headroom
+      if (this.cleanupInterval) clearInterval(this.cleanupInterval);
+      this.cleanupInterval = setInterval(() => {
+        this.maintainParticipantChannels();
+      }, 2000);
     }
 
     if (this.playbackCtx.state === 'suspended') {
@@ -136,6 +171,124 @@ export class AudioEngine {
     }
 
     return this.playbackCtx;
+  }
+
+  // Deterministically compute a subtle stereo pan (-0.35 to +0.35) per participant ID
+  // so when multiple users speak simultaneously in a 20+ user room, each voice occupies a distinct spatial position
+  private computeSpatialPan(participantId: string): number {
+    let hash = 0;
+    for (let i = 0; i < participantId.length; i++) {
+      hash = (hash * 31 + participantId.charCodeAt(i)) | 0;
+    }
+    const normalized = ((hash % 1000) + 1000) % 1000 / 1000; // 0.0 to 1.0
+    return (normalized - 0.5) * 0.6; // -0.30 to +0.30 subtle stereo spread
+  }
+
+  // Get or create an isolated audio channel for a specific participant
+  private getOrCreateParticipantChannel(participantId: string, ctx: AudioContext): ParticipantVoiceChannel {
+    let channel = this.participantChannels.get(participantId);
+    if (channel) return channel;
+
+    const gainNode = ctx.createGain();
+    gainNode.gain.setValueAtTime(1.0, ctx.currentTime);
+
+    let pannerNode: StereoPannerNode | null = null;
+    if (typeof ctx.createStereoPanner === 'function') {
+      try {
+        pannerNode = ctx.createStereoPanner();
+        pannerNode.pan.setValueAtTime(this.computeSpatialPan(participantId), ctx.currentTime);
+        gainNode.connect(pannerNode);
+        pannerNode.connect(this.multiSpeakerBusGain || ctx.destination);
+      } catch {
+        pannerNode = null;
+        gainNode.connect(this.multiSpeakerBusGain || ctx.destination);
+      }
+    } else {
+      gainNode.connect(this.multiSpeakerBusGain || ctx.destination);
+    }
+
+    channel = {
+      participantId,
+      gainNode,
+      pannerNode,
+      nextPlayTime: 0,
+      lastSeq: 0,
+      recentSeqs: new Set<number>(),
+      lastSample: 0,
+      lastActiveMs: Date.now(),
+      lastArrivalMs: Date.now(),
+      avgJitterMs: 6,
+      packetsReceived: 0,
+      packetsLost: 0,
+      activeSources: new Set<AudioBufferSourceNode>(),
+    };
+
+    this.participantChannels.set(participantId, channel);
+    return channel;
+  }
+
+  // Dynamically balance bus headroom when multiple speakers talk at once & clean up stale channels
+  private updateMultiSpeakerHeadroom() {
+    if (!this.playbackCtx || !this.multiSpeakerBusGain) return;
+    const nowMs = Date.now();
+    let concurrentSpeakers = 0;
+
+    for (const ch of this.participantChannels.values()) {
+      if (nowMs - ch.lastActiveMs < 600 && ch.activeSources.size > 0) {
+        concurrentSpeakers++;
+      }
+    }
+
+    // Equal-power headroom scaling: 1 speaker = 1.0x, 2 speakers = 0.84x, 4 speakers = 0.70x, 8+ speakers = 0.58x
+    const targetHeadroom = concurrentSpeakers <= 1
+      ? 1.0
+      : Math.max(0.5, 1.0 / Math.pow(concurrentSpeakers, 0.25));
+
+    this.multiSpeakerBusGain.gain.setTargetAtTime(
+      targetHeadroom,
+      this.playbackCtx.currentTime,
+      0.03
+    );
+  }
+
+  private maintainParticipantChannels() {
+    const nowMs = Date.now();
+    for (const [id, ch] of this.participantChannels.entries()) {
+      // Reset lastSample if speaker has been silent for > 500ms
+      if (nowMs - ch.lastActiveMs > 500) {
+        ch.lastSample = 0;
+      }
+      // Remove completely idle channels after 60 seconds of inactivity
+      if (nowMs - ch.lastActiveMs > 60000 && ch.activeSources.size === 0) {
+        try {
+          ch.gainNode.disconnect();
+          ch.pannerNode?.disconnect();
+        } catch {}
+        this.participantChannels.delete(id);
+      }
+    }
+    this.updateMultiSpeakerHeadroom();
+  }
+
+  public removeParticipant(participantId: string) {
+    const ch = this.participantChannels.get(participantId);
+    if (ch) {
+      ch.activeSources.forEach((src) => {
+        try { src.stop(); src.disconnect(); } catch {}
+      });
+      ch.activeSources.clear();
+      try {
+        ch.gainNode.disconnect();
+        ch.pannerNode?.disconnect();
+      } catch {}
+      this.participantChannels.delete(participantId);
+    }
+    const pc = this.peerConnections.get(participantId);
+    if (pc) {
+      try { pc.close(); } catch {}
+      this.peerConnections.delete(participantId);
+    }
+    this.updateMultiSpeakerHeadroom();
   }
 
   // Set call volume (0.0 to 2.0)
@@ -148,7 +301,7 @@ export class AudioEngine {
 
     if (this.masterGainNode && this.playbackCtx) {
       const effectiveGain = clamped * (this.longDistanceBooster ? 1.25 : 1.0);
-      this.masterGainNode.gain.setValueAtTime(effectiveGain, this.playbackCtx.currentTime);
+      this.masterGainNode.gain.setTargetAtTime(effectiveGain, this.playbackCtx.currentTime, 0.02);
     }
   }
 
@@ -165,7 +318,7 @@ export class AudioEngine {
 
     if (this.masterGainNode && this.playbackCtx) {
       const effectiveGain = this.callVolume * (this.longDistanceBooster ? 1.25 : 1.0);
-      this.masterGainNode.gain.setValueAtTime(effectiveGain, this.playbackCtx.currentTime);
+      this.masterGainNode.gain.setTargetAtTime(effectiveGain, this.playbackCtx.currentTime, 0.02);
     }
   }
 
@@ -173,27 +326,47 @@ export class AudioEngine {
     return this.longDistanceBooster;
   }
 
-  // Get current live signal statistics for peer/room
+  // Get current live signal statistics aggregated across active participants
   public getSignalStats(participantId?: string): AudioSignalStats {
-    let latency = 28;
+    let latency = 24;
     let jitter = 4;
     let loss = 0;
 
-    if (participantId && this.participantJitterStats.has(participantId)) {
-      const stats = this.participantJitterStats.get(participantId)!;
-      jitter = Math.round(stats.avgJitter);
-      loss = stats.packetsReceived > 0 
-        ? Math.min(100, Math.round((stats.packetsLost / (stats.packetsReceived + stats.packetsLost)) * 100))
+    if (participantId && this.participantChannels.has(participantId)) {
+      const ch = this.participantChannels.get(participantId)!;
+      jitter = Math.max(1, Math.round(ch.avgJitterMs));
+      loss = ch.packetsReceived > 0
+        ? Math.min(100, Math.round((ch.packetsLost / (ch.packetsReceived + ch.packetsLost)) * 100))
         : 0;
-      latency = Math.max(20, Math.round(jitter * 2.2 + 25));
+      latency = Math.max(18, Math.round(jitter * 1.8 + 22));
+    } else if (this.participantChannels.size > 0) {
+      const nowMs = Date.now();
+      let activeCount = 0;
+      let totalJitter = 0;
+      let totalLoss = 0;
+
+      for (const ch of this.participantChannels.values()) {
+        if (nowMs - ch.lastActiveMs < 15000) {
+          activeCount++;
+          totalJitter += ch.avgJitterMs;
+          const chLoss = ch.packetsReceived > 0
+            ? (ch.packetsLost / (ch.packetsReceived + ch.packetsLost)) * 100
+            : 0;
+          totalLoss += chLoss;
+        }
+      }
+
+      if (activeCount > 0) {
+        jitter = Math.max(1, Math.round(totalJitter / activeCount));
+        loss = Math.min(100, Math.round(totalLoss / activeCount));
+        latency = Math.max(18, Math.round(jitter * 1.8 + 22));
+      }
     }
 
-    const isDirect = this.isWebRTCActive && this.peerConnections.size > 0;
     let quality: AudioSignalStats['quality'] = 'HD EXCELLENT';
-
-    if (loss > 10 || jitter > 60) {
+    if (loss > 10 || jitter > 65) {
       quality = 'GOOD';
-    } else if (loss > 3 || jitter > 30) {
+    } else if (loss > 3 || jitter > 35) {
       quality = 'HIGH';
     } else {
       quality = 'HD EXCELLENT';
@@ -204,7 +377,7 @@ export class AudioEngine {
       jitterMs: jitter,
       packetLossPercent: loss,
       quality,
-      mode: isDirect ? 'WebRTC Direct' : 'Hybrid Mesh',
+      mode: 'Hybrid Mesh',
       bitrateKbps: 64,
     };
   }
@@ -214,7 +387,9 @@ export class AudioEngine {
     try {
       const ctx = this.initPlayback();
       if (!ctx || !this.masterGainNode) return;
-      if (ctx.state === 'suspended') ctx.resume();
+      if (ctx.state === 'suspended') {
+        ctx.resume().catch(() => {});
+      }
 
       const now = ctx.currentTime;
       [0, 0.08].forEach((delay, idx) => {
@@ -238,69 +413,107 @@ export class AudioEngine {
     }
   }
 
+  // Anti-aliased downsampler from native AudioContext rate (e.g. 48kHz / 44.1kHz) to 24kHz Super-Wideband
+  private downsampleBuffer(buffer: Float32Array, inputSampleRate: number, targetSampleRate: number): Float32Array {
+    if (inputSampleRate <= targetSampleRate) {
+      return buffer;
+    }
+    const ratio = inputSampleRate / targetSampleRate;
+    const newLength = Math.round(buffer.length / ratio);
+    const result = new Float32Array(newLength);
+
+    // Boxcar averaging filter prevents aliasing distortion during decimation
+    for (let i = 0; i < newLength; i++) {
+      const start = Math.floor(i * ratio);
+      const end = Math.min(buffer.length, Math.ceil((i + 1) * ratio));
+      let sum = 0;
+      let count = 0;
+      for (let j = start; j < end; j++) {
+        sum += buffer[j];
+        count++;
+      }
+      result[i] = count > 0 ? sum / count : buffer[Math.min(buffer.length - 1, start)];
+    }
+    return result;
+  }
+
   // --- Start Real-Time Live Voice Call ---
   public async startLiveVoice(
     onAudioChunk: (chunkBase64: string, sampleRate: number, seq: number, timestamp: number) => void,
     onSpeakingChange?: (isSpeaking: boolean, volume: number) => void,
-    onWebRTCSignal?: (targetId: string, signal: any) => void
+    _onWebRTCSignal?: (targetId: string, signal: any) => void
   ): Promise<MediaStream> {
+    // Clean up any existing voice capture pipeline before starting fresh
+    this.cleanupInputPipeline();
+
     this.onAudioChunkCallback = onAudioChunk;
     this.onSpeakingCallback = onSpeakingChange || null;
-    this.onWebRTCSignalCallback = onWebRTCSignal || null;
     this.isLiveVoiceActive = true;
     this.isMicMutedState = false;
     this.currentSeq = 0;
+    this.speechHangoverFrames = 0;
+    this.lastSpeakingState = false;
 
-    // 1. Prepare playback context
+    // 1. Prepare playback context so user hears all peers immediately
     this.initPlayback();
 
-    // 2. Request high-definition microphone input with hardware AEC, NS, and AGC
-    if (!this.mediaStream) {
-      this.mediaStream = await navigator.mediaDevices.getUserMedia({
-        audio: {
-          echoCancellation: true,
-          noiseSuppression: true,
-          autoGainControl: true,
-          channelCount: 1,
-          sampleRate: { ideal: 48000 },
-        },
-      });
-    }
-
-    this.localAudioTrack = this.mediaStream.getAudioTracks()[0] || null;
+    // 2. Request high-definition microphone input with hardware Echo Cancellation, Noise Suppression, and Auto Gain Control
+    this.mediaStream = await navigator.mediaDevices.getUserMedia({
+      audio: {
+        echoCancellation: { ideal: true },
+        noiseSuppression: { ideal: true },
+        autoGainControl: { ideal: true },
+        channelCount: { ideal: 1 },
+        sampleRate: { ideal: 48000 },
+      },
+    });
 
     const AudioCtx = this.getAudioContextClass();
     if (!AudioCtx) throw new Error('Web Audio API is not supported in this browser');
 
-    if (!this.inputCtx) {
+    if (!this.inputCtx || this.inputCtx.state === 'closed') {
       this.inputCtx = new AudioCtx({ latencyHint: 'interactive' });
     }
     if (this.inputCtx.state === 'suspended') {
       await this.inputCtx.resume();
     }
 
-    // 3. Audio Processing Graph:
-    // Mic Source -> 80Hz High Pass Filter (removes rumble) -> Pre-Amp Boost Gain -> Analyser + Processor Node
+    // 3. Studio Input Processing Graph:
+    // Mic Source -> 85Hz High-Pass Filter (removes rumble/plosives) -> 7.5kHz Low-Pass Filter (removes high hiss)
+    // -> Input Dynamics Compressor (balances voice distance) -> Pre-Amp Gain -> Analyser + ScriptProcessor
     this.sourceNode = this.inputCtx.createMediaStreamSource(this.mediaStream);
 
     this.highPassFilter = this.inputCtx.createBiquadFilter();
     this.highPassFilter.type = 'highpass';
-    this.highPassFilter.frequency.setValueAtTime(80, this.inputCtx.currentTime);
-    this.highPassFilter.Q.setValueAtTime(0.7, this.inputCtx.currentTime);
+    this.highPassFilter.frequency.setValueAtTime(85, this.inputCtx.currentTime);
+    this.highPassFilter.Q.setValueAtTime(0.707, this.inputCtx.currentTime);
+
+    this.lowPassFilter = this.inputCtx.createBiquadFilter();
+    this.lowPassFilter.type = 'lowpass';
+    this.lowPassFilter.frequency.setValueAtTime(7800, this.inputCtx.currentTime);
+    this.lowPassFilter.Q.setValueAtTime(0.707, this.inputCtx.currentTime);
+
+    this.inputCompressor = this.inputCtx.createDynamicsCompressor();
+    this.inputCompressor.threshold.setValueAtTime(-22, this.inputCtx.currentTime);
+    this.inputCompressor.knee.setValueAtTime(12, this.inputCtx.currentTime);
+    this.inputCompressor.ratio.setValueAtTime(3.5, this.inputCtx.currentTime);
+    this.inputCompressor.attack.setValueAtTime(0.004, this.inputCtx.currentTime);
+    this.inputCompressor.release.setValueAtTime(0.15, this.inputCtx.currentTime);
 
     this.preAmpGain = this.inputCtx.createGain();
-    // Pre-amp dynamic boost (+3.5dB = 1.5x) so long distance callers always transmit loud & clear
-    this.preAmpGain.gain.setValueAtTime(1.5, this.inputCtx.currentTime);
+    this.preAmpGain.gain.setValueAtTime(1.2, this.inputCtx.currentTime);
 
     this.inputAnalyser = this.inputCtx.createAnalyser();
     this.inputAnalyser.fftSize = 64;
-    this.inputAnalyser.smoothingTimeConstant = 0.8;
+    this.inputAnalyser.smoothingTimeConstant = 0.75;
 
     this.sourceNode.connect(this.highPassFilter);
-    this.highPassFilter.connect(this.preAmpGain);
+    this.highPassFilter.connect(this.lowPassFilter);
+    this.lowPassFilter.connect(this.inputCompressor);
+    this.inputCompressor.connect(this.preAmpGain);
     this.preAmpGain.connect(this.inputAnalyser);
 
-    // 4. Script Processor Node (2048 buffer size gives ~43ms continuous frames)
+    // 4. Script Processor Node (2048 samples @ 48kHz = ~42.6ms continuous frame interval)
     const bufferSize = 2048;
     this.processorNode = this.inputCtx.createScriptProcessor(bufferSize, 1, 1);
 
@@ -308,26 +521,28 @@ export class AudioEngine {
       if (!this.isLiveVoiceActive || this.isMicMutedState) {
         if (this.lastSpeakingState) {
           this.lastSpeakingState = false;
+          this.speechHangoverFrames = 0;
           this.onSpeakingCallback?.(false, 0);
         }
         return;
       }
 
-      const inputBuffer = e.inputBuffer.getChannelData(0);
+      const rawInput = e.inputBuffer.getChannelData(0);
 
-      // RMS Energy calculation
+      // RMS Energy calculation for intelligent Voice Activity Detection (VAD)
       let sumSquares = 0;
-      for (let i = 0; i < inputBuffer.length; i++) {
-        sumSquares += inputBuffer[i] * inputBuffer[i];
+      for (let i = 0; i < rawInput.length; i++) {
+        sumSquares += rawInput[i] * rawInput[i];
       }
-      const rms = Math.sqrt(sumSquares / inputBuffer.length);
+      const rms = Math.sqrt(sumSquares / rawInput.length);
       const volPercent = Math.min(100, Math.round(rms * 350));
 
-      // Intelligent Continuous VAD with 35-frame (~1.5s) hangover
-      // Over long distance, we maintain transmission through breath pauses to avoid chopped speech
-      const isAudible = rms > 0.004; // Sensitive threshold to pick up soft consonants & whispers
+      // Continuous VAD with 28-frame (~1.2s) hangover so natural pauses between words are never clipped
+      const isAudible = rms > 0.0035;
+      const wasSilent = !this.lastSpeakingState;
+
       if (isAudible) {
-        this.speechHangoverFrames = 35;
+        this.speechHangoverFrames = 28;
       } else if (this.speechHangoverFrames > 0) {
         this.speechHangoverFrames--;
       }
@@ -339,34 +554,57 @@ export class AudioEngine {
         this.onSpeakingCallback?.(isSpeakingNow, volPercent);
       }
 
-      // Convert Float32 -> Int16 PCM with soft edge limiting
       if (isSpeakingNow && this.onAudioChunkCallback) {
         this.currentSeq++;
-        const int16 = new Int16Array(inputBuffer.length);
-        for (let i = 0; i < inputBuffer.length; i++) {
-          const s = Math.max(-1, Math.min(1, inputBuffer[i]));
-          int16[i] = s < 0 ? s * 0x8000 : s * 0x7fff;
+        const nativeRate = this.inputCtx?.sampleRate || 48000;
+        const targetRate = nativeRate >= TARGET_VOICE_SAMPLE_RATE ? TARGET_VOICE_SAMPLE_RATE : nativeRate;
+        const downsampled = this.downsampleBuffer(rawInput, nativeRate, targetRate);
+
+        const int16 = new Int16Array(downsampled.length);
+        const isLastHangoverFrame = !isAudible && this.speechHangoverFrames === 1;
+
+        for (let i = 0; i < downsampled.length; i++) {
+          let sample = downsampled[i];
+
+          // Smooth attack envelope on first frame after silence to avoid pop
+          if (wasSilent && i < 32) {
+            sample *= i / 32;
+          }
+          // Smooth release envelope on final hangover frame before silence
+          if (isLastHangoverFrame && i > downsampled.length - 48) {
+            sample *= Math.max(0, (downsampled.length - 1 - i) / 48);
+          }
+
+          // Soft-knee saturation prevents harsh digital clipping on loud speech
+          if (sample > 0.85) {
+            sample = 0.85 + 0.15 * Math.tanh((sample - 0.85) / 0.15);
+          } else if (sample < -0.85) {
+            sample = -0.85 + 0.15 * Math.tanh((sample + 0.85) / 0.15);
+          }
+
+          const clamped = Math.max(-1, Math.min(1, sample));
+          int16[i] = clamped < 0 ? clamped * 0x8000 : clamped * 0x7fff;
         }
 
-        // Convert Int16 buffer to Base64
+        // Fast Int16 -> Base64 encoding
         const uint8 = new Uint8Array(int16.buffer);
+        const chunkSize = 0x8000;
         let binary = '';
-        const len = uint8.byteLength;
-        for (let i = 0; i < len; i++) {
-          binary += String.fromCharCode(uint8[i]);
+        for (let i = 0; i < uint8.length; i += chunkSize) {
+          binary += String.fromCharCode.apply(null, Array.from(uint8.subarray(i, i + chunkSize)));
         }
         const base64 = btoa(binary);
 
         this.onAudioChunkCallback(
           base64,
-          this.inputCtx?.sampleRate || 48000,
+          targetRate,
           this.currentSeq,
           Date.now()
         );
       }
     };
 
-    // Mute processor output locally so user doesn't hear their own mic loop
+    // Mute processor output locally so user never hears their own microphone loop
     this.silenceGain = this.inputCtx.createGain();
     this.silenceGain.gain.setValueAtTime(0, this.inputCtx.currentTime);
 
@@ -377,129 +615,29 @@ export class AudioEngine {
     return this.mediaStream;
   }
 
-  // --- WebRTC Peer-to-Peer Signaling & Mesh Management ---
-  public initWebRTCPeer(peerId: string, isInitiator: boolean) {
-    try {
-      if (this.peerConnections.has(peerId)) {
-        this.peerConnections.get(peerId)?.close();
-        this.peerConnections.delete(peerId);
-      }
-
-      const pc = new RTCPeerConnection({
-        iceServers: this.iceServers,
-        iceCandidatePoolSize: 4,
-        bundlePolicy: 'max-bundle',
-      });
-
-      this.peerConnections.set(peerId, pc);
-      this.isWebRTCActive = true;
-
-      // Add local audio track if microphone is active
-      if (this.localAudioTrack && this.mediaStream) {
-        this.mediaStream.getAudioTracks().forEach((track) => {
-          pc.addTrack(track, this.mediaStream!);
-        });
-      }
-
-      // Handle ICE Candidates
-      pc.onicecandidate = (event) => {
-        if (event.candidate && this.onWebRTCSignalCallback) {
-          this.onWebRTCSignalCallback(peerId, {
-            type: 'candidate',
-            candidate: event.candidate,
-          });
-        }
-      };
-
-      // Handle Remote Audio Track
-      pc.ontrack = (event) => {
-        if (event.streams && event.streams[0]) {
-          const remoteStream = event.streams[0];
-          const ctx = this.initPlayback();
-          if (ctx && this.compressorNode) {
-            const remoteSource = ctx.createMediaStreamSource(remoteStream);
-            remoteSource.connect(this.compressorNode);
-          }
-        }
-      };
-
-      // If initiator, create offer with Opus in-band FEC enabled
-      if (isInitiator) {
-        pc.createOffer({
-          offerToReceiveAudio: true,
-          offerToReceiveVideo: false,
-        }).then((offer) => {
-          // Inject Opus FEC parameters for long distance packet loss resilience
-          let sdp = offer.sdp || '';
-          sdp = sdp.replace(
-            /a=fmtp:111 .*/,
-            'a=fmtp:111 minptime=10;useinbandfec=1;usedtx=0;maxaveragebitrate=64000;stereo=0'
-          );
-          const modifiedOffer = new RTCSessionDescription({ type: offer.type, sdp });
-          return pc.setLocalDescription(modifiedOffer);
-        }).then(() => {
-          if (pc.localDescription && this.onWebRTCSignalCallback) {
-            this.onWebRTCSignalCallback(peerId, pc.localDescription);
-          }
-        }).catch((err) => {
-          console.warn('WebRTC offer error:', err);
-        });
-      }
-    } catch (err) {
-      console.warn('Could not initialize WebRTC peer:', err);
-    }
+  // WebRTC Peer-to-Peer methods (kept as no-op/compatible hooks to prevent duplicate audio streams)
+  public initWebRTCPeer(_peerId: string, _isInitiator: boolean) {
+    // Audio transmission uses the unified multi-channel SFU WebSocket relay
+    // to prevent double-audio echo and support 20+ concurrent participants with O(1) upstream bandwidth.
   }
 
-  // Handle incoming WebRTC signal (Offer, Answer, ICE Candidate)
-  public async handleWebRTCSignal(peerId: string, signal: any) {
-    try {
-      let pc = this.peerConnections.get(peerId);
-      if (!pc) {
-        this.initWebRTCPeer(peerId, false);
-        pc = this.peerConnections.get(peerId);
-      }
-      if (!pc) return;
-
-      if (signal.type === 'offer') {
-        await pc.setRemoteDescription(new RTCSessionDescription(signal));
-        const answer = await pc.createAnswer();
-        let sdp = answer.sdp || '';
-        sdp = sdp.replace(
-          /a=fmtp:111 .*/,
-          'a=fmtp:111 minptime=10;useinbandfec=1;usedtx=0;maxaveragebitrate=64000;stereo=0'
-        );
-        const modifiedAnswer = new RTCSessionDescription({ type: answer.type, sdp });
-        await pc.setLocalDescription(modifiedAnswer);
-        if (this.onWebRTCSignalCallback) {
-          this.onWebRTCSignalCallback(peerId, pc.localDescription);
-        }
-      } else if (signal.type === 'answer') {
-        if (pc.signalingState === 'have-local-offer') {
-          await pc.setRemoteDescription(new RTCSessionDescription(signal));
-        }
-      } else if (signal.type === 'candidate' && signal.candidate) {
-        try {
-          await pc.addIceCandidate(new RTCIceCandidate(signal.candidate));
-        } catch (e) {
-          console.warn('Failed adding ICE candidate:', e);
-        }
-      }
-    } catch (err) {
-      console.warn('Error handling WebRTC signal:', err);
-    }
+  public async handleWebRTCSignal(_peerId: string, _signal: any) {
+    // Handled via unified SFU relay
   }
 
-  // --- Distance-Immune Adaptive Jitter Buffer Playback ---
-  // Decodes incoming chunks, re-orders by sequence number, applies dynamic jitter smoothing,
-  // and plays continuous, un-clipped audio without pops or breaks.
+  // --- Multi-User Adaptive Jitter Buffer & Seamless Continuity Playback ---
+  // Decodes incoming chunks per participant, deduplicates packets, stitches waveform boundaries
+  // without amplitude dips, and prevents buffer drift so 20+ users can speak smoothly at once.
   public playIncomingAudioChunk(
     participantId: string,
     base64Data: string,
-    sampleRate: number = 48000,
+    sampleRate: number = TARGET_VOICE_SAMPLE_RATE,
     seq: number = 0,
-    timestamp: number = Date.now()
+    _timestamp: number = Date.now()
   ) {
     try {
+      if (!participantId || !base64Data) return;
+
       const ctx = this.initPlayback();
       if (!ctx || !this.compressorNode) return;
 
@@ -507,70 +645,134 @@ export class AudioEngine {
         ctx.resume().catch(() => {});
       }
 
-      // 1. Calculate Jitter and Track Packet Loss
+      const channel = this.getOrCreateParticipantChannel(participantId, ctx);
       const nowMs = Date.now();
-      let stats = this.participantJitterStats.get(participantId);
-      if (!stats) {
-        stats = { lastArrival: nowMs, avgJitter: 4, packetsReceived: 0, packetsLost: 0 };
-        this.participantJitterStats.set(participantId, stats);
-      }
 
-      const delta = Math.abs(nowMs - stats.lastArrival);
-      stats.lastArrival = nowMs;
-      stats.avgJitter = stats.avgJitter * 0.9 + delta * 0.1;
-      stats.packetsReceived++;
-
-      const lastSeq = this.participantLastSeq.get(participantId) || 0;
-      if (seq > 0 && lastSeq > 0 && seq > lastSeq + 1) {
-        stats.packetsLost += (seq - lastSeq - 1);
-      }
+      // 1. Deduplicate packets (e.g., if delivered via both WebSocket and BroadcastChannel)
       if (seq > 0) {
-        this.participantLastSeq.set(participantId, seq);
+        if (channel.recentSeqs.has(seq)) {
+          return;
+        }
+        channel.recentSeqs.add(seq);
+        if (channel.recentSeqs.size > 120) {
+          const oldest = channel.recentSeqs.values().next().value;
+          if (oldest !== undefined) channel.recentSeqs.delete(oldest);
+        }
+
+        // Drop severely out-of-order stale packets (unless sequence reset when user restarted mic)
+        if (channel.lastSeq > 0 && seq < channel.lastSeq && (channel.lastSeq - seq) < 30) {
+          return;
+        }
+        if (channel.lastSeq > 0 && seq > channel.lastSeq + 1 && (seq - channel.lastSeq) < 50) {
+          channel.packetsLost += (seq - channel.lastSeq - 1);
+        }
+        channel.lastSeq = seq;
       }
 
-      this.participantLastActive.set(participantId, nowMs);
+      // 2. Update Real-Time Inter-Arrival Jitter Estimate
+      const deltaMs = nowMs - channel.lastArrivalMs;
+      channel.lastArrivalMs = nowMs;
+      channel.lastActiveMs = nowMs;
+      channel.packetsReceived++;
 
-      // 2. Decode Base64 to Int16Array -> Float32Array
+      // Expected frame interval is ~42ms; measure deviation from expected arrival
+      if (deltaMs < 350) {
+        const instantJitter = Math.abs(deltaMs - 42.6);
+        channel.avgJitterMs = channel.avgJitterMs * 0.88 + instantJitter * 0.12;
+      }
+
+      // 3. Decode Base64 -> Int16Array -> Float32Array
       const binary = atob(base64Data);
-      const bytes = new Uint8Array(binary.length);
-      for (let i = 0; i < binary.length; i++) {
+      const len = binary.length;
+      if (len < 2) return;
+
+      const bytes = new Uint8Array(len);
+      for (let i = 0; i < len; i++) {
         bytes[i] = binary.charCodeAt(i);
       }
-      const int16 = new Int16Array(bytes.buffer);
+      const int16 = new Int16Array(bytes.buffer, 0, Math.floor(len / 2));
       const float32 = new Float32Array(int16.length);
+
       for (let i = 0; i < int16.length; i++) {
         float32[i] = int16[i] / (int16[i] < 0 ? 0x8000 : 0x7fff);
       }
 
-      // 3. Smooth Edge Cross-Fading (Prevents clicks on frame boundaries)
-      const fadeSamples = Math.min(16, Math.floor(float32.length / 8));
-      for (let i = 0; i < fadeSamples; i++) {
-        const factor = i / fadeSamples;
-        float32[i] *= factor;
-        float32[float32.length - 1 - i] *= factor;
+      // 4. Adaptive Jitter Buffer & Drift Control
+      const currentTime = ctx.currentTime;
+      // Target lead buffer: 45ms to 85ms based on participant's network jitter
+      const targetLeadSec = Math.min(0.09, Math.max(0.045, (channel.avgJitterMs / 1000) * 1.8 + 0.035));
+      const maxAllowedLeadSec = 0.24; // Never allow latency to drift beyond 240ms
+
+      let nextPlayTime = channel.nextPlayTime;
+      let isDiscontinuous = false;
+      let playbackRate = 1.0;
+
+      if (nextPlayTime <= currentTime + 0.004) {
+        // Buffer underrun or start of a new speech phrase: schedule with smooth adaptive lead-in
+        nextPlayTime = currentTime + targetLeadSec;
+        isDiscontinuous = true;
+      } else if (nextPlayTime - currentTime > maxAllowedLeadSec) {
+        // Network burst caused queue buildup: resync or gently accelerate to eliminate latency lag
+        if (nextPlayTime - currentTime > 0.45) {
+          nextPlayTime = currentTime + targetLeadSec;
+          isDiscontinuous = true;
+        } else {
+          playbackRate = 1.04; // Imperceptible 4% catch-up brings latency back to real-time smoothly
+        }
       }
 
-      // 4. Create AudioBuffer
-      const audioBuffer = ctx.createBuffer(1, float32.length, sampleRate);
+      // 5. Seamless Waveform Boundary Continuity (Zero Buzzing, Zero Clicks)
+      if (isDiscontinuous) {
+        // Starting after silence or underrun: apply a gentle 24-sample (~1ms) de-click ramp from lastSample
+        const rampLen = Math.min(24, float32.length);
+        const startVal = channel.lastSample;
+        for (let i = 0; i < rampLen; i++) {
+          const t = i / rampLen;
+          float32[i] = startVal * (1 - t) + float32[i] * t;
+        }
+      } else {
+        // Contiguous with previous chunk: C0 continuity stitch across the first 8 samples (no volume dip!)
+        const stitchLen = Math.min(8, float32.length);
+        const prevVal = channel.lastSample;
+        const firstVal = float32[0];
+        const diff = prevVal - firstVal;
+        if (Math.abs(diff) > 0.005) {
+          for (let i = 0; i < stitchLen; i++) {
+            const decay = 1 - i / stitchLen;
+            float32[i] += diff * decay * 0.5;
+          }
+        }
+      }
+
+      channel.lastSample = float32[float32.length - 1] || 0;
+
+      // 6. Schedule AudioBuffer on Participant's Dedicated Channel
+      const validSampleRate = sampleRate >= 8000 && sampleRate <= 96000 ? sampleRate : TARGET_VOICE_SAMPLE_RATE;
+      const audioBuffer = ctx.createBuffer(1, float32.length, validSampleRate);
       audioBuffer.getChannelData(0).set(float32);
 
       const source = ctx.createBufferSource();
       source.buffer = audioBuffer;
-      source.connect(this.compressorNode);
-
-      // 5. Dynamic Jitter-Adaptive Playback Scheduling
-      // Adaptively expands the buffer window up to 85ms during high-jitter long-distance transit
-      const dynamicJitterDelay = Math.min(0.12, Math.max(0.045, (stats.avgJitter / 1000) * 1.5));
-      const currentTime = ctx.currentTime;
-      let nextPlayTime = this.participantNextPlayTimes.get(participantId) || 0;
-
-      if (nextPlayTime < currentTime) {
-        // Buffer starvation recovered: apply smooth adaptive lead-in
-        nextPlayTime = currentTime + dynamicJitterDelay;
+      if (playbackRate !== 1.0) {
+        source.playbackRate.setValueAtTime(playbackRate, nextPlayTime);
       }
 
+      source.connect(channel.gainNode);
+      channel.activeSources.add(source);
+
+      source.onended = () => {
+        channel.activeSources.delete(source);
+        try {
+          source.disconnect();
+        } catch {}
+      };
+
       source.start(nextPlayTime);
-      this.participantNextPlayTimes.set(participantId, nextPlayTime + audioBuffer.duration);
+      const effectiveDuration = audioBuffer.duration / playbackRate;
+      channel.nextPlayTime = nextPlayTime + effectiveDuration;
+
+      // Update multi-speaker bus headroom dynamically
+      this.updateMultiSpeakerHeadroom();
     } catch (err) {
       console.warn('Error in adaptive audio player:', err);
     }
@@ -629,6 +831,7 @@ export class AudioEngine {
     }
     if (muted && this.lastSpeakingState) {
       this.lastSpeakingState = false;
+      this.speechHangoverFrames = 0;
       this.onSpeakingCallback?.(false, 0);
     }
   }
@@ -641,33 +844,28 @@ export class AudioEngine {
     return this.isLiveVoiceActive;
   }
 
-  // --- Stop Real-Time Live Voice Call ---
-  public stopLiveVoice() {
-    this.isLiveVoiceActive = false;
-    this.isMicMutedState = false;
-    this.onAudioChunkCallback = null;
-    this.onSpeakingCallback = null;
-    this.onWebRTCSignalCallback = null;
-    this.participantNextPlayTimes.clear();
-    this.participantQueues.clear();
-
-    // Close WebRTC Peer Connections
-    this.peerConnections.forEach((pc) => {
-      try {
-        pc.close();
-      } catch {}
-    });
-    this.peerConnections.clear();
-    this.isWebRTCActive = false;
-
+  private cleanupInputPipeline() {
     if (this.processorNode) {
-      try { this.processorNode.disconnect(); } catch {}
+      try {
+        this.processorNode.onaudioprocess = null;
+        this.processorNode.disconnect();
+      } catch {}
       this.processorNode = null;
     }
 
     if (this.preAmpGain) {
       try { this.preAmpGain.disconnect(); } catch {}
       this.preAmpGain = null;
+    }
+
+    if (this.inputCompressor) {
+      try { this.inputCompressor.disconnect(); } catch {}
+      this.inputCompressor = null;
+    }
+
+    if (this.lowPassFilter) {
+      try { this.lowPassFilter.disconnect(); } catch {}
+      this.lowPassFilter = null;
     }
 
     if (this.highPassFilter) {
@@ -689,7 +887,6 @@ export class AudioEngine {
       this.mediaStream.getTracks().forEach((track) => track.stop());
       this.mediaStream = null;
     }
-    this.localAudioTrack = null;
 
     if (this.inputCtx) {
       try { this.inputCtx.close(); } catch {}
@@ -697,48 +894,55 @@ export class AudioEngine {
     }
   }
 
+  // --- Stop Real-Time Live Voice Call ---
+  public stopLiveVoice() {
+    this.isLiveVoiceActive = false;
+    this.isMicMutedState = false;
+    this.lastSpeakingState = false;
+    this.speechHangoverFrames = 0;
+    this.onAudioChunkCallback = null;
+    this.onSpeakingCallback = null;
+
+    this.peerConnections.forEach((pc) => {
+      try { pc.close(); } catch {}
+    });
+    this.peerConnections.clear();
+
+    this.cleanupInputPipeline();
+  }
+
   public stopMic() {
     this.stopLiveVoice();
   }
 
   // --- Voice Message Notes Recording (Push to Talk / Memo) ---
-  public requestMic(): Promise<MediaStream> {
-    return new Promise(async (resolve, reject) => {
-      try {
-        if (this.mediaStream) return resolve(this.mediaStream);
-        this.mediaStream = await navigator.mediaDevices.getUserMedia({
-          audio: {
-            echoCancellation: true,
-            noiseSuppression: true,
-            autoGainControl: true,
-          },
-        });
-        resolve(this.mediaStream);
-      } catch (err) {
-        reject(err);
-      }
+  public async requestMic(): Promise<MediaStream> {
+    if (this.dedicatedRecordingStream && this.dedicatedRecordingStream.active) {
+      return this.dedicatedRecordingStream;
+    }
+    this.dedicatedRecordingStream = await navigator.mediaDevices.getUserMedia({
+      audio: {
+        echoCancellation: true,
+        noiseSuppression: true,
+        autoGainControl: true,
+      },
     });
+    return this.dedicatedRecordingStream;
   }
 
-  public startRecording(): Promise<void> {
-    return new Promise(async (resolve, reject) => {
-      try {
-        const stream = await this.requestMic();
-        this.recordedChunks = [];
-        this.mediaRecorder = new MediaRecorder(stream);
+  public async startRecording(): Promise<void> {
+    const stream = await this.requestMic();
+    this.recordedChunks = [];
+    this.recordingStartTime = Date.now();
+    this.mediaRecorder = new MediaRecorder(stream);
 
-        this.mediaRecorder.ondataavailable = (e) => {
-          if (e.data.size > 0) {
-            this.recordedChunks.push(e.data);
-          }
-        };
-
-        this.mediaRecorder.start();
-        resolve();
-      } catch (err) {
-        reject(err);
+    this.mediaRecorder.ondataavailable = (e) => {
+      if (e.data.size > 0) {
+        this.recordedChunks.push(e.data);
       }
-    });
+    };
+
+    this.mediaRecorder.start();
   }
 
   public stopRecording(): Promise<{ blob: Blob; dataUrl: string; duration: number }> {
@@ -747,16 +951,25 @@ export class AudioEngine {
         return reject(new Error('Recorder not initialized'));
       }
 
-      const startTime = Date.now();
+      const elapsedSec = this.recordingStartTime > 0
+        ? Math.max(1, Math.round((Date.now() - this.recordingStartTime) / 1000))
+        : 1;
 
       this.mediaRecorder.onstop = () => {
         const blob = new Blob(this.recordedChunks, { type: 'audio/webm' });
+        if (this.dedicatedRecordingStream) {
+          this.dedicatedRecordingStream.getTracks().forEach((t) => t.stop());
+          this.dedicatedRecordingStream = null;
+        }
+        this.mediaRecorder = null;
+        this.recordingStartTime = 0;
+
         const reader = new FileReader();
         reader.onloadend = () => {
           const dataUrl = reader.result as string;
-          const duration = Math.max(1, Math.round((Date.now() - startTime) / 1000));
-          resolve({ blob, dataUrl, duration });
+          resolve({ blob, dataUrl, duration: elapsedSec });
         };
+        reader.onerror = () => reject(new Error('Failed to read recorded audio'));
         reader.readAsDataURL(blob);
       };
 

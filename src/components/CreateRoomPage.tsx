@@ -1,8 +1,9 @@
 import React, { useState, useEffect } from 'react';
-import { Sparkles, Radio, Clock, Users, ArrowRight, ShieldCheck, RefreshCw, Globe, KeyRound, ClipboardPaste, Link as LinkIcon, AlertCircle } from 'lucide-react';
+import { Sparkles, Radio, Clock, Users, ArrowRight, ShieldCheck, RefreshCw, Globe, KeyRound, ClipboardPaste, AlertCircle } from 'lucide-react';
 import type { SelfDestructDuration, RoomSummary } from '../types.ts';
 import { sounds } from '../utils/soundEffects.ts';
 import { apiClient } from '../utils/apiClient.ts';
+import { safeGetStorage } from '../utils/safeStorage.ts';
 
 interface CreateRoomPageProps {
   onCreateRoom: (data: {
@@ -24,7 +25,9 @@ export const CreateRoomPage: React.FC<CreateRoomPageProps> = ({
   isCreating,
 }) => {
   const [activeTab, setActiveTab] = useState<'create' | 'join_code'>('create');
-  const [hostName, setHostName] = useState('');
+  const [hostName, setHostName] = useState(() => {
+    return safeGetStorage('fc_user_name') || '';
+  });
   const [roomName, setRoomName] = useState('');
   const [timer, setTimer] = useState<SelfDestructDuration>('none');
   const [liveVoiceEnabled, setLiveVoiceEnabled] = useState(false);
@@ -35,7 +38,7 @@ export const CreateRoomPage: React.FC<CreateRoomPageProps> = ({
   const [isJoiningByCode, setIsJoiningByCode] = useState(false);
   const [codeErrorMessage, setCodeErrorMessage] = useState('');
 
-  // Live active rooms state
+  // Live active rooms state (strictly live rooms, no predefined entries)
   const [liveOpenRooms, setLiveOpenRooms] = useState<RoomSummary[]>([]);
   const [loadingRooms, setLoadingRooms] = useState(false);
 
@@ -43,10 +46,9 @@ export const CreateRoomPage: React.FC<CreateRoomPageProps> = ({
     setLoadingRooms(true);
     try {
       const data = await apiClient.getOpenRooms();
-      // Deduplicate and filter out any rooms with 0 participants
       const seen = new Set<string>();
       const unique = data.filter((r) => {
-        if (!r.id || seen.has(r.id) || r.participantCount <= 0) return false;
+        if (!r.id || seen.has(r.id) || r.participantCount <= 0 || r.id === 'room_0249be') return false;
         seen.add(r.id);
         return true;
       });
@@ -64,30 +66,10 @@ export const CreateRoomPage: React.FC<CreateRoomPageProps> = ({
     return () => clearInterval(interval);
   }, []);
 
-  const getTimerSubtext = (selectedTimer: SelfDestructDuration) => {
-    switch (selectedTimer) {
-      case '5m':
-        return 'Your link and code become your chat room — messages and the entire monolith will auto-destruct 5 minutes after launch.';
-      case '10m':
-        return 'Your link and code become your chat room — messages and the entire monolith will auto-destruct 10 minutes after launch.';
-      case '30m':
-        return 'Your link and code become your chat room — messages and the entire monolith will auto-destruct 30 minutes after launch.';
-      case '1h':
-        return 'Your link and code become your chat room — messages and the entire monolith will auto-destruct 1 hour after launch.';
-      case '3h':
-        return 'Your link and code become your chat room — messages and the entire monolith will auto-destruct 3 hours after launch.';
-      case '24h':
-        return 'Your link and code become your chat room — messages and the entire monolith will auto-destruct 24 hours after launch.';
-      case 'none':
-      default:
-        return 'Your link and code become your chat room — share it once and the conversation stays alive forever.';
-    }
-  };
-
   const handleCreateSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!hostName.trim()) {
-      setErrorMessage('Please enter your name to initialize the monolith');
+      setErrorMessage('Please enter your name to create a room');
       return;
     }
     setErrorMessage('');
@@ -144,26 +126,23 @@ export const CreateRoomPage: React.FC<CreateRoomPageProps> = ({
   };
 
   return (
-    <div className="relative min-h-screen flex flex-col justify-between p-4 sm:p-6 z-10 select-none">
+    <div className="relative min-h-screen bg-[#20251F] text-[#EAE8DE] flex flex-col justify-between p-4 sm:p-6 z-10 select-none">
       {/* Top Header Centered */}
-      <div className="w-full flex flex-col justify-center items-center text-center mb-4 sm:mb-6 z-10 border-b border-white/10 pb-4">
-        <h1 className="text-xl sm:text-2xl tracking-[0.25em] font-bold uppercase text-white">
-          FRIENDCHAT
+      <div className="w-full flex flex-col justify-center items-center text-center mb-4 sm:mb-6 border-b border-[#41483E] pb-4">
+        <h1 className="font-handwritten text-4xl sm:text-5xl font-semibold tracking-wide text-[#EAE8DE] leading-none">
+          FriendChat
         </h1>
       </div>
 
       {/* Main Workspace: 2-Column Responsive Grid */}
       <div className="w-full max-w-5xl mx-auto my-auto py-4 grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">
-        {/* Creation Monolith Card */}
-        <div 
+        {/* Create / Join Room Card — Dark Forest Grey Surface & Sage Accents */}
+        <div
           id="create-room-card"
-          className="lg:col-span-7 w-full p-5 sm:p-7 border border-white/10 bg-white/5 backdrop-blur-xl rounded-sm relative overflow-hidden group shadow-2xl holo-card glow-accent"
+          className="lg:col-span-7 w-full p-5 sm:p-7 border border-[#41483E] bg-[#30392F] rounded-lg relative"
         >
-          {/* Top highlight gradient line */}
-          <div className="absolute top-0 left-0 w-full h-[1px] bg-gradient-to-r from-transparent via-cyan-400/50 to-transparent pointer-events-none" />
-
-          {/* Section Mode Switcher Tabs */}
-          <div className="flex border-b border-white/10 mb-5 pb-1 gap-2">
+          {/* Mode Switcher Tabs */}
+          <div className="flex border-b border-[#41483E] mb-6 gap-2">
             <button
               type="button"
               id="tab-mode-create"
@@ -172,14 +151,14 @@ export const CreateRoomPage: React.FC<CreateRoomPageProps> = ({
                 setActiveTab('create');
                 setErrorMessage('');
               }}
-              className={`flex-1 pb-2.5 text-[10px] sm:text-xs font-mono font-bold uppercase tracking-wider transition-all flex items-center justify-center gap-2 border-b-2 cursor-pointer ${
+              className={`flex-1 pb-2.5 text-xs font-medium tracking-wide transition-colors flex items-center justify-center gap-2 border-b-2 cursor-pointer ${
                 activeTab === 'create'
-                  ? 'border-cyan-400 text-cyan-300'
-                  : 'border-transparent text-white/40 hover:text-white/70'
+                  ? 'border-[#78866B] text-[#EAE8DE]'
+                  : 'border-transparent text-[#A9AEA2] hover:text-[#EAE8DE]'
               }`}
             >
-              <Sparkles className="w-3.5 h-3.5" />
-              <span>GENERATE CODE & LINK</span>
+              <Sparkles className="w-3.5 h-3.5 text-[#78A88A]" />
+              <span>Generate Code & Link</span>
             </button>
 
             <button
@@ -190,68 +169,66 @@ export const CreateRoomPage: React.FC<CreateRoomPageProps> = ({
                 setActiveTab('join_code');
                 setCodeErrorMessage('');
               }}
-              className={`flex-1 pb-2.5 text-[10px] sm:text-xs font-mono font-bold uppercase tracking-wider transition-all flex items-center justify-center gap-2 border-b-2 cursor-pointer relative ${
+              className={`flex-1 pb-2.5 text-xs font-medium tracking-wide transition-colors flex items-center justify-center gap-2 border-b-2 cursor-pointer ${
                 activeTab === 'join_code'
-                  ? 'border-cyan-400 text-cyan-300'
-                  : 'border-transparent text-white/40 hover:text-white/70'
+                  ? 'border-[#78866B] text-[#EAE8DE]'
+                  : 'border-transparent text-[#A9AEA2] hover:text-[#EAE8DE]'
               }`}
             >
-              <KeyRound className="w-3.5 h-3.5 text-cyan-400" />
-              <span>PASTE THE CODE TO JOIN</span>
+              <KeyRound className="w-3.5 h-3.5 text-[#78A88A]" />
+              <span>Paste Code to Join</span>
             </button>
           </div>
 
-          {/* TAB 1: GENERATE CODE & LINK FORM */}
+          {/* TAB 1: CREATE ROOM FORM */}
           {activeTab === 'create' && (
             <form onSubmit={handleCreateSubmit} className="space-y-4">
               {/* Host Name Input */}
-
-              {/* Host Name Input */}
               <div>
-                <label 
+                <label
                   htmlFor="input-hostname"
-                  className="text-[9px] uppercase tracking-widest text-white/40 block mb-2 font-mono"
+                  className="text-xs text-[#A9AEA2] block mb-1.5"
                 >
-                  YOUR CALLSIGN / NAME <span className="text-cyan-400">*</span>
+                  Your name <span className="text-[#B58B69]">*</span>
                 </label>
                 <input
                   id="input-hostname"
                   type="text"
                   value={hostName}
                   onChange={(e) => setHostName(e.target.value)}
-                  placeholder=""
+                  placeholder="Enter your name"
                   maxLength={30}
-                  className="w-full bg-black/60 border border-white/20 py-2.5 px-3 text-[16px] sm:text-xs text-white placeholder-white/30 focus:outline-none focus:border-cyan-400 rounded-sm font-mono transition-all"
+                  className="w-full bg-[#272D27] border border-[#41483E] py-2.5 px-3.5 text-[16px] sm:text-sm text-[#EAE8DE] placeholder-[#A9AEA2]/60 focus:outline-none focus:border-[#78866B] rounded-md transition-colors"
                   autoFocus
                 />
               </div>
 
               {/* Room Name Input (Optional) */}
               <div>
-                <label 
+                <label
                   htmlFor="input-roomname"
-                  className="text-[9px] uppercase tracking-widest text-white/40 block mb-2 font-mono"
+                  className="text-xs text-[#A9AEA2] block mb-1.5"
                 >
-                  MONOLITH ROOM NAME (OPTIONAL)
+                  Room name (optional)
                 </label>
                 <input
                   id="input-roomname"
                   type="text"
                   value={roomName}
                   onChange={(e) => setRoomName(e.target.value)}
-                  placeholder=""
+                  placeholder="Enter a room name"
                   maxLength={40}
-                  className="w-full bg-black/60 border border-white/20 py-2.5 px-3 text-[16px] sm:text-xs text-white placeholder-white/30 focus:outline-none focus:border-cyan-400 rounded-sm font-mono transition-all"
+                  className="w-full bg-[#272D27] border border-[#41483E] py-2.5 px-3.5 text-[16px] sm:text-sm text-[#EAE8DE] placeholder-[#A9AEA2]/60 focus:outline-none focus:border-[#78866B] rounded-md transition-colors"
                 />
               </div>
 
               {/* Self-Destruct Timer */}
               <div>
-                <label 
+                <label
                   htmlFor="select-timer"
-                  className="text-[9px] uppercase tracking-widest text-white/40 block mb-2 font-mono"
+                  className="text-xs text-[#A9AEA2] block mb-1.5"
                 >
-                  SELF DESTRUCT TIMER
+                  Self-destruct timer
                 </label>
                 <div className="relative">
                   <select
@@ -261,29 +238,26 @@ export const CreateRoomPage: React.FC<CreateRoomPageProps> = ({
                       sounds.playClick();
                       setTimer(e.target.value as SelfDestructDuration);
                     }}
-                    className="w-full bg-black/60 border border-white/20 py-2.5 px-3 text-xs text-white appearance-none focus:outline-none focus:border-cyan-400 rounded-sm font-mono cursor-pointer pr-8"
+                    className="w-full bg-[#272D27] border border-[#41483E] py-2.5 px-3.5 text-xs sm:text-sm text-[#EAE8DE] appearance-none focus:outline-none focus:border-[#78866B] rounded-md cursor-pointer pr-9 transition-colors"
                   >
-                    <option value="none" className="bg-[#09090b] text-white font-mono">NO TIMER – CHAT LIVES FOREVER</option>
-                    <option value="5m" className="bg-[#09090b] text-white font-mono">5 MIN – AUTO DESTRUCT</option>
-                    <option value="10m" className="bg-[#09090b] text-white font-mono">10 MIN – AUTO DESTRUCT</option>
-                    <option value="30m" className="bg-[#09090b] text-white font-mono">30 MIN – AUTO DESTRUCT</option>
-                    <option value="1h" className="bg-[#09090b] text-white font-mono">1 HR – AUTO DESTRUCT</option>
-                    <option value="3h" className="bg-[#09090b] text-white font-mono">3 HR – AUTO DESTRUCT</option>
-                    <option value="24h" className="bg-[#09090b] text-white font-mono">24 HR – AUTO DESTRUCT</option>
+                    <option value="none" className="bg-[#272D27] text-[#EAE8DE]">No timer — chat lives forever</option>
+                    <option value="5m" className="bg-[#272D27] text-[#EAE8DE]">5 minutes — auto destruct</option>
+                    <option value="10m" className="bg-[#272D27] text-[#EAE8DE]">10 minutes — auto destruct</option>
+                    <option value="30m" className="bg-[#272D27] text-[#EAE8DE]">30 minutes — auto destruct</option>
+                    <option value="1h" className="bg-[#272D27] text-[#EAE8DE]">1 hour — auto destruct</option>
+                    <option value="3h" className="bg-[#272D27] text-[#EAE8DE]">3 hours — auto destruct</option>
+                    <option value="24h" className="bg-[#272D27] text-[#EAE8DE]">24 hours — auto destruct</option>
                   </select>
-                  <div className="absolute right-3 top-1/2 -translate-y-1/2 pointer-events-none text-[9px] text-white/50">▼</div>
+                  <div className="absolute right-3.5 top-1/2 -translate-y-1/2 pointer-events-none text-[10px] text-[#A9AEA2]">▼</div>
                 </div>
               </div>
 
-              {/* TOGGLES */}
-              <div className="space-y-3 pt-1 border-t border-white/10">
-                {/* LIVE VOICE CHAT */}
+              {/* Live Voice Chat Toggle */}
+              <div className="pt-2 border-t border-[#41483E]">
                 <div className="flex items-center justify-between py-1">
-                  <div>
-                    <span className="text-[10px] uppercase tracking-widest text-white/80 font-mono block">
-                      Live Voice Chat
-                    </span>
-                  </div>
+                  <span className="text-xs text-[#EAE8DE]">
+                    Live Voice Chat
+                  </span>
 
                   <button
                     type="button"
@@ -294,14 +268,18 @@ export const CreateRoomPage: React.FC<CreateRoomPageProps> = ({
                       sounds.playClick();
                       setLiveVoiceEnabled(!liveVoiceEnabled);
                     }}
-                    className={`w-8 h-4 border border-white/30 p-[2px] cursor-pointer transition-all ${
-                      liveVoiceEnabled ? 'bg-white/20' : 'bg-black/60'
+                    className={`w-10 h-5 rounded-full border p-[2px] cursor-pointer transition-colors ${
+                      liveVoiceEnabled
+                        ? 'bg-[#78866B] border-[#78866B]'
+                        : 'bg-[#272D27] border-[#41483E]'
                     }`}
                   >
-                    <div 
-                      className={`w-3 h-full bg-white transition-transform ${
-                        liveVoiceEnabled ? 'translate-x-3.5' : 'translate-x-0 bg-white/40'
-                      }`} 
+                    <div
+                      className={`w-3.5 h-3.5 rounded-full transition-transform ${
+                        liveVoiceEnabled
+                          ? 'translate-x-5 bg-[#20251F]'
+                          : 'translate-x-0 bg-[#A9AEA2]'
+                      }`}
                     />
                   </button>
                 </div>
@@ -309,143 +287,135 @@ export const CreateRoomPage: React.FC<CreateRoomPageProps> = ({
 
               {/* Error Message */}
               {errorMessage && (
-                <div className="p-2 bg-red-950/40 border border-red-500/40 rounded-sm text-red-400 text-xs text-center font-mono">
+                <div className="p-2.5 bg-[#362C24] border border-[#B58B69] rounded-md text-[#EAE8DE] text-xs text-center">
                   {errorMessage}
                 </div>
               )}
 
-              {/* ACTION BUTTON */}
+              {/* Sage-Green Primary Action Button */}
               <button
                 type="submit"
                 id="btn-create-secret-link"
                 disabled={isCreating}
-                className="w-full py-3.5 px-6 bg-white hover:bg-white/90 text-black uppercase text-[10px] sm:text-xs font-bold tracking-widest rounded-sm transition-all shadow-[0_0_20px_rgba(255,255,255,0.2)] active:scale-[0.99] flex items-center justify-center gap-2 cursor-pointer font-mono disabled:opacity-50"
+                className="w-full py-3 px-6 bg-[#78866B] hover:bg-[#869578] active:bg-[#6A775E] text-[#181C17] text-xs sm:text-sm font-semibold tracking-wide rounded-md transition-colors flex items-center justify-center gap-2 cursor-pointer disabled:opacity-50"
               >
-                <Sparkles className="w-3.5 h-3.5 text-black" />
+                <Sparkles className="w-4 h-4 text-[#181C17]" />
                 <span>
-                  {isCreating ? 'SYNTHESIZING CODE & LINK...' : 'INITIALIZE CODE & LINK'}
+                  {isCreating ? 'Creating Code & Link...' : 'Create Code & Link'}
                 </span>
               </button>
 
               {/* Quick switch to paste code */}
-              <div className="text-center pt-2 border-t border-white/5">
+              <div className="text-center pt-2 border-t border-[#41483E]">
                 <button
                   type="button"
                   onClick={() => {
                     sounds.playClick();
                     setActiveTab('join_code');
                   }}
-                  className="text-[10px] font-mono text-cyan-400/80 hover:text-cyan-300 transition-colors inline-flex items-center gap-1 cursor-pointer"
+                  className="text-xs text-[#A9AEA2] hover:text-[#EAE8DE] transition-colors inline-flex items-center gap-1.5 cursor-pointer"
                 >
-                  <KeyRound className="w-3 h-3" />
-                  <span>PASTE CODE TO JOIN →</span>
+                  <KeyRound className="w-3.5 h-3.5 text-[#78A88A]" />
+                  <span>Have a code? Paste code to join →</span>
                 </button>
               </div>
             </form>
           )}
 
-          {/* TAB 2: PASTE THE CODE TO JOIN SECTION */}
+          {/* TAB 2: PASTE THE CODE TO JOIN */}
           {activeTab === 'join_code' && (
             <form onSubmit={handleJoinByCodeSubmit} className="space-y-4">
-              <div className="bg-gradient-to-br from-cyan-950/40 via-black/80 to-purple-950/30 border border-cyan-500/40 rounded-sm p-4 text-center space-y-3 relative overflow-hidden">
-                <div className="flex items-center justify-between border-b border-cyan-500/20 pb-2">
-                  <div className="flex items-center gap-1.5 text-cyan-300 font-mono text-[10px] uppercase tracking-widest font-bold">
-                    <KeyRound className="w-3.5 h-3.5 text-cyan-400" />
-                    <span>PASTE THE CODE TO JOIN</span>
-                  </div>
+              <div className="bg-[#272D27] border border-[#41483E] rounded-md p-4 space-y-3">
+                <div className="flex items-center gap-1.5 text-[#A9AEA2] text-xs font-medium">
+                  <KeyRound className="w-3.5 h-3.5 text-[#78A88A]" />
+                  <span>Enter room code</span>
                 </div>
 
-                {/* Big Cyber Monospace Code Input & Paste Action */}
-                <div className="space-y-2">
-                  <div className="relative">
-                    <input
-                      id="input-room-code"
-                      type="text"
-                      value={inputCode}
-                      onChange={(e) => {
-                        const cleaned = e.target.value.replace(/[^A-Za-z0-9]/g, '').slice(0, 6).toUpperCase();
-                        setInputCode(cleaned);
-                        if (codeErrorMessage) setCodeErrorMessage('');
-                      }}
-                      placeholder=""
-                      maxLength={6}
-                      autoFocus
-                      className="w-full bg-black/90 border-2 border-cyan-500/50 focus:border-cyan-400 py-3.5 px-4 text-xl sm:text-2xl font-mono font-black text-center tracking-[0.35em] text-cyan-300 placeholder-white/20 focus:outline-none rounded-sm transition-all shadow-[0_0_20px_rgba(6,182,212,0.15)] uppercase"
-                    />
-                    
-                    {/* Paste Button inside or beside */}
-                    <button
-                      type="button"
-                      id="btn-paste-code"
-                      onClick={handlePasteFromClipboard}
-                      title="Paste code from clipboard"
-                      className="absolute right-2 top-1/2 -translate-y-1/2 px-2.5 py-1.5 bg-cyan-950/80 hover:bg-cyan-900 border border-cyan-500/40 text-cyan-300 hover:text-white rounded-sm text-[9px] font-mono flex items-center gap-1 transition-all cursor-pointer"
-                    >
-                      <ClipboardPaste className="w-3 h-3" />
-                      <span className="hidden sm:inline">PASTE</span>
-                    </button>
-                  </div>
+                <div className="relative">
+                  <input
+                    id="input-room-code"
+                    type="text"
+                    value={inputCode}
+                    onChange={(e) => {
+                      const cleaned = e.target.value.replace(/[^A-Za-z0-9]/g, '').slice(0, 6).toUpperCase();
+                      setInputCode(cleaned);
+                      if (codeErrorMessage) setCodeErrorMessage('');
+                    }}
+                    placeholder="4829XK"
+                    maxLength={6}
+                    autoFocus
+                    className="w-full bg-[#20251F] border border-[#41483E] focus:border-[#78866B] py-3 px-4 text-xl sm:text-2xl font-mono font-bold text-center tracking-[0.35em] text-[#EAE8DE] placeholder-[#A9AEA2]/45 focus:outline-none rounded-md transition-colors uppercase"
+                  />
+
+                  <button
+                    type="button"
+                    id="btn-paste-code"
+                    onClick={handlePasteFromClipboard}
+                    title="Paste code from clipboard"
+                    className="absolute right-2.5 top-1/2 -translate-y-1/2 px-2.5 py-1.5 bg-[#30392F] hover:bg-[#3A4439] border border-[#41483E] text-[#EAE8DE] rounded-md text-[11px] flex items-center gap-1 transition-colors cursor-pointer"
+                  >
+                    <ClipboardPaste className="w-3.5 h-3.5 text-[#78A88A]" />
+                    <span className="hidden sm:inline">Paste</span>
+                  </button>
                 </div>
               </div>
 
               {/* Error Alert */}
               {codeErrorMessage && (
-                <div className="p-3 bg-red-950/60 border border-red-500/50 rounded-sm text-red-300 text-xs font-mono flex items-center gap-2">
-                  <AlertCircle className="w-4 h-4 text-red-400 shrink-0" />
+                <div className="p-3 bg-[#362C24] border border-[#B58B69] rounded-md text-[#EAE8DE] text-xs flex items-center gap-2">
+                  <AlertCircle className="w-4 h-4 text-[#B58B69] shrink-0" />
                   <span>{codeErrorMessage}</span>
                 </div>
               )}
 
-              {/* Submit Button */}
+              {/* Sage-Green Join Button */}
               <button
                 type="submit"
                 id="btn-submit-room-code"
                 disabled={isJoiningByCode || !inputCode.trim()}
-                className="w-full py-3.5 px-6 bg-cyan-400 hover:bg-cyan-300 text-black uppercase text-[10px] sm:text-xs font-bold tracking-widest rounded-sm transition-all shadow-[0_0_25px_rgba(6,182,212,0.4)] active:scale-[0.99] flex items-center justify-center gap-2 cursor-pointer font-mono disabled:opacity-40 disabled:cursor-not-allowed"
+                className="w-full py-3 px-6 bg-[#78866B] hover:bg-[#869578] active:bg-[#6A775E] text-[#181C17] text-xs sm:text-sm font-semibold tracking-wide rounded-md transition-colors flex items-center justify-center gap-2 cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed"
               >
                 {isJoiningByCode ? (
                   <>
-                    <RefreshCw className="w-3.5 h-3.5 animate-spin text-black" />
-                    <span>CONNECTING WITH CODE...</span>
+                    <RefreshCw className="w-4 h-4 animate-spin text-[#181C17]" />
+                    <span>Joining room...</span>
                   </>
                 ) : (
                   <>
-                    <ShieldCheck className="w-3.5 h-3.5 text-black" />
-                    <span>JOIN MONOLITH WITH CODE</span>
-                    <ArrowRight className="w-3.5 h-3.5 text-black" />
+                    <ShieldCheck className="w-4 h-4 text-[#181C17]" />
+                    <span>Join Room</span>
+                    <ArrowRight className="w-4 h-4 text-[#181C17]" />
                   </>
                 )}
               </button>
 
               {/* Switch back to create */}
-              <div className="text-center pt-2 border-t border-white/5">
+              <div className="text-center pt-2 border-t border-[#41483E]">
                 <button
                   type="button"
                   onClick={() => {
                     sounds.playClick();
                     setActiveTab('create');
                   }}
-                  className="text-[10px] font-mono text-white/50 hover:text-white transition-colors inline-flex items-center gap-1 cursor-pointer"
+                  className="text-xs text-[#A9AEA2] hover:text-[#EAE8DE] transition-colors inline-flex items-center gap-1.5 cursor-pointer"
                 >
-                  <Sparkles className="w-3 h-3 text-cyan-400" />
-                  <span>Want to host a new session? Generate new code & link →</span>
+                  <Sparkles className="w-3.5 h-3.5 text-[#78A88A]" />
+                  <span>Want to host a new room? Generate code & link →</span>
                 </button>
               </div>
             </form>
           )}
         </div>
 
-        {/* Live Active Channels List (ALWAYS DISPLAYED) */}
-        <div 
+        {/* Live Channels Panel (Dark Forest Grey Card, Strictly Real Live Rooms) */}
+        <div
           id="live-open-monoliths-card"
-          className="lg:col-span-5 w-full p-5 sm:p-6 border border-white/10 bg-white/5 backdrop-blur-xl rounded-sm relative overflow-hidden group shadow-2xl holo-card"
+          className="lg:col-span-5 w-full p-5 sm:p-6 border border-[#41483E] bg-[#30392F] rounded-lg"
         >
-          <div className="absolute top-0 left-0 w-full h-[1px] bg-gradient-to-r from-transparent via-cyan-400/40 to-transparent pointer-events-none" />
-
-          <div className="flex items-center justify-between mb-4 border-b border-white/10 pb-3 font-mono">
+          <div className="flex items-center justify-between mb-4 border-b border-[#41483E] pb-3">
             <div className="flex items-center gap-2">
-              <Globe className="w-3.5 h-3.5 text-cyan-300 animate-pulse" />
-              <h3 className="text-[11px] uppercase tracking-[0.2em] text-white/90 font-bold">
+              <Globe className="w-4 h-4 text-[#78A88A]" />
+              <h3 className="text-sm text-[#EAE8DE] font-semibold">
                 Live Channels ({liveOpenRooms.length})
               </h3>
             </div>
@@ -455,23 +425,19 @@ export const CreateRoomPage: React.FC<CreateRoomPageProps> = ({
                 sounds.playClick();
                 fetchLiveRooms();
               }}
-              className="p-1 text-white/40 hover:text-white rounded-sm border border-white/10 transition-colors cursor-pointer"
+              className="p-1.5 text-[#A9AEA2] hover:text-[#EAE8DE] rounded-md border border-[#41483E] bg-[#272D27] hover:bg-[#2F362E] transition-colors cursor-pointer"
               title="Refresh active rooms"
             >
-              <RefreshCw className={`w-3 h-3 ${loadingRooms ? 'animate-spin' : ''}`} />
+              <RefreshCw className={`w-3.5 h-3.5 ${loadingRooms ? 'animate-spin' : ''}`} />
             </button>
           </div>
 
-          <p className="text-[9px] font-mono text-white/40 mb-3 uppercase tracking-wider">
-            Active rooms discovered on network:
-          </p>
-
-          <div className="space-y-2.5 max-h-[360px] overflow-y-auto pr-1 font-mono">
+          <div className="space-y-2.5 max-h-[360px] overflow-y-auto pr-1">
             {liveOpenRooms.length === 0 ? (
-              <div className="p-6 text-center border border-dashed border-white/10 rounded-sm bg-black/40 space-y-2">
-                <Globe className="w-6 h-6 text-white/20 mx-auto" />
-                <p className="text-[11px] text-white/50 uppercase tracking-wide">
-                  No live rooms currently active
+              <div className="py-12 px-4 text-center border border-dashed border-[#41483E] rounded-md bg-[#272D27] flex flex-col items-center justify-center min-h-[160px] space-y-2">
+                <Globe className="w-5 h-5 text-[#A9AEA2]/60 mx-auto" />
+                <p className="text-xs text-[#A9AEA2]">
+                  No live channels right now
                 </p>
               </div>
             ) : (
@@ -479,18 +445,18 @@ export const CreateRoomPage: React.FC<CreateRoomPageProps> = ({
                 <div
                   key={room.id}
                   id={`home-open-room-${room.id}`}
-                  className="p-3 bg-black/60 hover:bg-black/90 border border-white/10 hover:border-cyan-500/40 rounded-sm transition-all flex flex-col gap-2 group"
+                  className="p-3.5 bg-[#272D27] hover:bg-[#2B322B] border border-[#41483E] hover:border-[#78866B] rounded-md transition-colors flex flex-col gap-2"
                 >
                   <div className="flex items-start justify-between gap-2">
-                    <div>
-                      <div className="text-xs font-bold text-white uppercase tracking-wide group-hover:text-cyan-300 transition-colors">
+                    <div className="min-w-0">
+                      <div className="text-sm font-semibold text-[#EAE8DE] truncate">
                         {room.name}
                       </div>
-                      <div className="text-[9px] text-white/40 mt-0.5 flex items-center gap-2">
-                        <span>Host: <span className="text-white/80">@{room.hostName}</span></span>
+                      <div className="text-xs text-[#A9AEA2] mt-0.5 flex items-center gap-2 flex-wrap">
+                        <span>Host: <span className="text-[#EAE8DE]">@{room.hostName}</span></span>
                         {room.code && (
-                          <span className="text-cyan-400 bg-cyan-950/60 px-1 py-0.2 border border-cyan-500/30 rounded text-[8px]">
-                            CODE: {room.code}
+                          <span className="text-[#B58B69] font-mono text-[11px]">
+                            · {room.code}
                           </span>
                         )}
                       </div>
@@ -505,29 +471,29 @@ export const CreateRoomPage: React.FC<CreateRoomPageProps> = ({
                           onRequestJoinRoom(room.id);
                         }
                       }}
-                      className="px-2.5 py-1.5 bg-white hover:bg-white/90 text-black text-[9px] font-mono font-bold uppercase tracking-widest rounded-sm flex items-center gap-1 shadow-sm shrink-0 transition-all cursor-pointer active:scale-95"
+                      className="px-3 py-1.5 bg-[#78866B] hover:bg-[#869578] text-[#181C17] text-xs font-semibold rounded-md flex items-center gap-1 shrink-0 transition-colors cursor-pointer"
                     >
-                      <ShieldCheck className="w-3 h-3 text-black" />
                       <span>Join</span>
-                      <ArrowRight className="w-2.5 h-2.5" />
+                      <ArrowRight className="w-3 h-3" />
                     </button>
                   </div>
 
-                  <div className="flex flex-wrap items-center gap-2 text-[9px] text-white/40 pt-1 border-t border-white/5">
-                    <span className="inline-flex items-center gap-1 text-cyan-300">
-                      <Users className="w-2.5 h-2.5" />
-                      <span>{room.participantCount} online</span>
+                  <div className="flex flex-wrap items-center gap-3 text-[11px] text-[#A9AEA2] pt-2 border-t border-[#41483E]">
+                    <span className="inline-flex items-center gap-1.5 text-[#78A88A]">
+                      <span className="w-1.5 h-1.5 rounded-full bg-[#78A88A]" />
+                      <Users className="w-3 h-3" />
+                      <span className="tabular-nums">{room.participantCount} online</span>
                     </span>
 
                     {room.liveVoiceEnabled && (
-                      <span className="inline-flex items-center gap-1 text-emerald-400 bg-emerald-950/40 px-1 py-0.2 rounded-sm border border-emerald-500/30">
-                        <Radio className="w-2.5 h-2.5 animate-pulse" />
-                        <span>Voice Active</span>
+                      <span className="inline-flex items-center gap-1 text-[#B58B69]">
+                        <Radio className="w-3 h-3" />
+                        <span>Voice</span>
                       </span>
                     )}
 
-                    <span className="inline-flex items-center gap-1 text-white/30 ml-auto">
-                      <Clock className="w-2.5 h-2.5" />
+                    <span className="inline-flex items-center gap-1 text-[#A9AEA2] ml-auto">
+                      <Clock className="w-3 h-3" />
                       <span>{room.timer}</span>
                     </span>
                   </div>
@@ -537,7 +503,6 @@ export const CreateRoomPage: React.FC<CreateRoomPageProps> = ({
           </div>
         </div>
       </div>
-
     </div>
   );
 };

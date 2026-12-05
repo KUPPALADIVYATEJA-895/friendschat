@@ -4,6 +4,30 @@ class SoundSynthesizer {
   private ctx: AudioContext | null = null;
   public enabled: boolean = true;
 
+  constructor() {
+    try {
+      if (typeof window !== 'undefined' && window.localStorage) {
+        const saved = window.localStorage.getItem('fc_sound_enabled');
+        if (saved === 'false') {
+          this.enabled = false;
+        }
+      }
+    } catch {}
+  }
+
+  public setEnabled(val: boolean) {
+    this.enabled = Boolean(val);
+    try {
+      if (typeof window !== 'undefined' && window.localStorage) {
+        window.localStorage.setItem('fc_sound_enabled', this.enabled ? 'true' : 'false');
+      }
+    } catch {}
+  }
+
+  public isEnabled(): boolean {
+    return this.enabled;
+  }
+
   private initCtx() {
     if (!this.ctx && typeof window !== 'undefined') {
       const AudioCtx = window.AudioContext || (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
@@ -12,7 +36,7 @@ class SoundSynthesizer {
       }
     }
     if (this.ctx && this.ctx.state === 'suspended') {
-      this.ctx.resume();
+      this.ctx.resume().catch(() => {});
     }
   }
 

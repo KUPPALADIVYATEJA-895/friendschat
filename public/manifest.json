@@ -4,8 +4,8 @@
   "description": "Private, real-time encrypted secret chat monolith.",
   "start_url": "/",
   "display": "standalone",
-  "background_color": "#09090b",
-  "theme_color": "#09090b",
+  "background_color": "#20251F",
+  "theme_color": "#20251F",
   "orientation": "portrait",
   "icons": [
     {

@@ -16,20 +16,17 @@ import {
   Smartphone, 
   Monitor, 
   Activity, 
-  Cpu, 
   CheckCircle2, 
-  ArrowRight,
-  TrendingUp,
   Radio,
   Lock,
   ChevronDown,
   ChevronUp,
   Copy,
   Check,
-  Calendar,
-  Link as LinkIcon
+  Calendar
 } from 'lucide-react';
-import type { AdminMonitoringData, AdminActivityItem } from '../types';
+import type { AdminMonitoringData } from '../types.ts';
+import { safeGetStorage, safeSetStorage } from '../utils/safeStorage.ts';
 
 interface AdminPortalProps {
   isOpen: boolean;
@@ -39,19 +36,23 @@ interface AdminPortalProps {
 export const AdminPortal: React.FC<AdminPortalProps> = ({ isOpen, onClose }) => {
   // Auth state - Password authentication (admin1234)
   const [adminToken, setAdminToken] = useState<string | null>(() => {
-    return sessionStorage.getItem('fc_admin_token') || null;
+    try {
+      return sessionStorage.getItem('fc_admin_token') || null;
+    } catch {
+      return null;
+    }
   });
   const [password, setPassword] = useState<string>('');
   const [showPassword, setShowPassword] = useState(false);
   const [isLoading, setIsLoading] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [successMsg, setSuccessMsg] = useState<string | null>(null);
+  const [confirmingReset, setConfirmingReset] = useState(false);
 
   // Telemetry state
   const [data, setData] = useState<AdminMonitoringData | null>(null);
   const [isRefreshing, setIsRefreshing] = useState(false);
   const [hoveredBar, setHoveredBar] = useState<string | null>(null);
-  const [hoveredSlice, setHoveredSlice] = useState<string | null>(null);
 
   // Selected date state for 14-day chart & stay duration calculation
   const [selectedDateIndex, setSelectedDateIndex] = useState<number | null>(null);
@@ -65,10 +66,10 @@ export const AdminPortal: React.FC<AdminPortalProps> = ({ isOpen, onClose }) => 
   useEffect(() => {
     const pingSession = async () => {
       try {
-        let vId = localStorage.getItem('fc_visitor_id');
+        let vId = safeGetStorage('fc_visitor_id');
         if (!vId) {
           vId = 'v_' + Math.random().toString(36).substring(2, 11);
-          localStorage.setItem('fc_visitor_id', vId);
+          safeSetStorage('fc_visitor_id', vId);
         }
         const isMobile = /Android|webOS|iPhone|iPad|iPod|BlackBerry|IEMobile|Opera Mini/i.test(navigator.userAgent);
         await fetch('/api/analytics/ping', {
@@ -97,7 +98,9 @@ export const AdminPortal: React.FC<AdminPortalProps> = ({ isOpen, onClose }) => 
       });
       if (res.status === 401) {
         setAdminToken(null);
-        sessionStorage.removeItem('fc_admin_token');
+        try {
+          sessionStorage.removeItem('fc_admin_token');
+        } catch {}
         setErrorMsg('Session expired. Please enter clearance password.');
         return;
       }
@@ -143,7 +146,9 @@ export const AdminPortal: React.FC<AdminPortalProps> = ({ isOpen, onClose }) => 
       if (!res.ok) throw new Error(json.error || 'Access denied: Invalid password');
 
       setAdminToken(json.token);
-      sessionStorage.setItem('fc_admin_token', json.token);
+      try {
+        sessionStorage.setItem('fc_admin_token', json.token);
+      } catch {}
       setPassword('');
       setSuccessMsg('Clearance granted.');
       setErrorMsg(null);
@@ -157,17 +162,24 @@ export const AdminPortal: React.FC<AdminPortalProps> = ({ isOpen, onClose }) => 
   // Logout
   const handleLogout = () => {
     setAdminToken(null);
-    sessionStorage.removeItem('fc_admin_token');
+    try {
+      sessionStorage.removeItem('fc_admin_token');
+    } catch {}
     setPassword('');
+    setConfirmingReset(false);
     setSuccessMsg(null);
     setErrorMsg(null);
   };
 
-  // Reset telemetry data
+  // Reset telemetry data (inline two-step confirmation without blocking window.confirm)
   const handleResetData = async () => {
     if (!adminToken) return;
-    if (!confirm('Are you sure you want to reset all telemetry and monitoring data?')) return;
+    if (!confirmingReset) {
+      setConfirmingReset(true);
+      return;
+    }
 
+    setConfirmingReset(false);
     try {
       const res = await fetch('/api/admin/reset-data', {
         method: 'POST',
@@ -184,7 +196,7 @@ export const AdminPortal: React.FC<AdminPortalProps> = ({ isOpen, onClose }) => 
   // Copy Room Link to clipboard
   const handleCopyLink = (linkId: string, url: string) => {
     const fullUrl = url.startsWith('http') ? url : `${window.location.origin}${url}`;
-    navigator.clipboard.writeText(fullUrl);
+    navigator.clipboard?.writeText(fullUrl).catch(() => {});
     setCopiedLinkId(linkId);
     setTimeout(() => {
       setCopiedLinkId((prev) => (prev === linkId ? null : prev));
@@ -415,11 +427,13 @@ export const AdminPortal: React.FC<AdminPortalProps> = ({ isOpen, onClose }) => 
 
                 {/* Reset Data */}
                 <button
+                  type="button"
                   onClick={handleResetData}
+                  onBlur={() => setConfirmingReset(false)}
                   className="flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-rose-950/40 border border-rose-500/40 hover:bg-rose-900/40 text-rose-300 font-mono text-xs cursor-pointer transition-all"
                 >
                   <Trash2 className="w-3.5 h-3.5" />
-                  <span>Reset data</span>
+                  <span>{confirmingReset ? 'Click again to confirm' : 'Reset data'}</span>
                 </button>
 
                 {/* Logout */}

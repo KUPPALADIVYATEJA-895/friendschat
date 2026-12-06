@@ -143,13 +143,14 @@ function loadRoomsFromDisk() {
 // Load existing active rooms on startup
 loadRoomsFromDisk();
 
-// --- TELEMETRY & MONITORING STORE ---
+// --- TELEMETRY & MONITORING STORE (PERSISTED TO DISK) ---
 interface VisitorSession {
   id: string;
   ip: string;
   device: 'desktop' | 'mobile';
   startedAt: number;
   lastActive: number;
+  activeDays: string[];
 }
 
 interface ActivityEvent {
@@ -165,9 +166,117 @@ interface ActivityEvent {
   roomLink?: string;
 }
 
+interface PersistedMonitoringStore {
+  telemetryClearedAt: number;
+  lastSavedAt: number;
+  visitors: VisitorSession[];
+  activityEvents: ActivityEvent[];
+}
+
+const MONITORING_REPORTS_FILE = path.join(process.cwd(), '.monitoring_reports.json');
 const visitors = new Map<string, VisitorSession>();
 const activityEvents: ActivityEvent[] = [];
 const adminSessions = new Set<string>();
+let telemetryClearedAt = Date.now();
+let lastMonitoringSavedAt = Date.now();
+let saveMonitoringTimer: ReturnType<typeof setTimeout> | null = null;
+let isMonitoringDiskWriting = false;
+let queuedMonitoringDiskWrite = false;
+
+function getLocalDateKey(ts: number): string {
+  const d = new Date(ts);
+  const year = d.getFullYear();
+  const month = String(d.getMonth() + 1).padStart(2, '0');
+  const day = String(d.getDate()).padStart(2, '0');
+  return `${year}-${month}-${day}`;
+}
+
+function getLocalMonthKey(year: number, monthIndex: number): string {
+  return `${year}-${String(monthIndex + 1).padStart(2, '0')}`;
+}
+
+async function performMonitoringDiskSave(): Promise<void> {
+  if (isMonitoringDiskWriting) {
+    queuedMonitoringDiskWrite = true;
+    return;
+  }
+  isMonitoringDiskWriting = true;
+  try {
+    lastMonitoringSavedAt = Date.now();
+    const payload: PersistedMonitoringStore = {
+      telemetryClearedAt,
+      lastSavedAt: lastMonitoringSavedAt,
+      visitors: Array.from(visitors.values()),
+      activityEvents: activityEvents.slice(0, 200),
+    };
+    await fs.promises.writeFile(MONITORING_REPORTS_FILE, JSON.stringify(payload), 'utf-8');
+  } catch (err) {
+    console.error('[Monitoring] Failed to save reports to disk:', err);
+  } finally {
+    isMonitoringDiskWriting = false;
+    if (queuedMonitoringDiskWrite) {
+      queuedMonitoringDiskWrite = false;
+      scheduleSaveMonitoringToDisk();
+    }
+  }
+}
+
+function scheduleSaveMonitoringToDisk() {
+  if (saveMonitoringTimer) return;
+  saveMonitoringTimer = setTimeout(() => {
+    saveMonitoringTimer = null;
+    performMonitoringDiskSave();
+  }, 800);
+}
+
+function loadMonitoringFromDisk() {
+  try {
+    if (fs.existsSync(MONITORING_REPORTS_FILE)) {
+      const raw = fs.readFileSync(MONITORING_REPORTS_FILE, 'utf-8');
+      const parsed = JSON.parse(raw) as Partial<PersistedMonitoringStore>;
+      if (typeof parsed.telemetryClearedAt === 'number') {
+        telemetryClearedAt = parsed.telemetryClearedAt;
+      }
+      if (typeof parsed.lastSavedAt === 'number') {
+        lastMonitoringSavedAt = parsed.lastSavedAt;
+      }
+      if (Array.isArray(parsed.visitors)) {
+        for (const v of parsed.visitors) {
+          if (v && typeof v.id === 'string') {
+            const fallbackDay = getLocalDateKey(v.lastActive || v.startedAt || Date.now());
+            const activeDays = Array.isArray(v.activeDays) && v.activeDays.length > 0
+              ? Array.from(new Set(v.activeDays.filter((d): d is string => typeof d === 'string')))
+              : [fallbackDay];
+            visitors.set(v.id, {
+              id: v.id,
+              ip: v.ip || '0.0.0.0',
+              device: v.device === 'mobile' ? 'mobile' : 'desktop',
+              startedAt: v.startedAt || Date.now(),
+              lastActive: v.lastActive || Date.now(),
+              activeDays,
+            });
+          }
+        }
+      }
+      if (Array.isArray(parsed.activityEvents)) {
+        activityEvents.length = 0;
+        for (const ev of parsed.activityEvents.slice(0, 200)) {
+          if (ev && typeof ev.id === 'string') {
+            activityEvents.push(ev);
+          }
+        }
+      }
+      console.log(`[Monitoring] Loaded ${visitors.size} visitors and ${activityEvents.length} events from disk`);
+    } else {
+      // Persist an initial clean file so reports are immediately backed on disk
+      scheduleSaveMonitoringToDisk();
+    }
+  } catch (err) {
+    console.error('[Monitoring] Failed to load reports from disk:', err);
+  }
+}
+
+loadMonitoringFromDisk();
 
 function logActivity(
   type: string,
@@ -195,6 +304,7 @@ function logActivity(
   if (activityEvents.length > 200) {
     activityEvents.pop();
   }
+  scheduleSaveMonitoringToDisk();
 }
 
 // Helper to calculate expiry time
@@ -435,42 +545,246 @@ setInterval(() => {
 
 // --- REST API ROUTES ---
 
-// Telemetry Ping (heartbeat & visitor session recording)
+function countLiveFriendChatUsers(now: number): number {
+  let activePingCount = 0;
+  for (const v of visitors.values()) {
+    if (v.lastActive >= telemetryClearedAt && now - v.lastActive < 90 * 1000) {
+      activePingCount++;
+    }
+  }
+
+  const activePresenceIds = new Set<string>();
+  for (const user of presenceSockets.values()) {
+    if (user.connectedAt >= telemetryClearedAt) {
+      activePresenceIds.add(user.id);
+    }
+  }
+
+  const activeRoomUserIds = new Set<string>();
+  for (const client of clientSockets.values()) {
+    const room = rooms.get(client.roomId);
+    if (room && !room.isBurned && room.createdAt >= telemetryClearedAt) {
+      activeRoomUserIds.add(client.participantId);
+    }
+  }
+
+  return Math.max(activePingCount, activePresenceIds.size, activeRoomUserIds.size);
+}
+
+function buildAdminStats(now: number) {
+  const oneDayMs = 24 * 60 * 60 * 1000;
+  const nowDate = new Date(now);
+  const todayKey = getLocalDateKey(now);
+
+  const last7DayKeys = new Set<string>();
+  const last7DaysList: { key: string; dayLabel: string }[] = [];
+  for (let i = 6; i >= 0; i--) {
+    const d = new Date(now - i * oneDayMs);
+    const key = getLocalDateKey(d.getTime());
+    last7DayKeys.add(key);
+    last7DaysList.push({
+      key,
+      dayLabel: d.toLocaleDateString('en-US', { weekday: 'short' }),
+    });
+  }
+
+  const last30DayKeys = new Set<string>();
+  for (let i = 29; i >= 0; i--) {
+    last30DayKeys.add(getLocalDateKey(now - i * oneDayMs));
+  }
+
+  const currentMonthKey = getLocalMonthKey(nowDate.getFullYear(), nowDate.getMonth());
+  const prevMonthDate = new Date(nowDate.getFullYear(), nowDate.getMonth() - 1, 1);
+  const lastMonthKey = getLocalMonthKey(prevMonthDate.getFullYear(), prevMonthDate.getMonth());
+
+  const activeVisitors = Array.from(visitors.values()).filter(
+    (v) => v.lastActive >= telemetryClearedAt
+  );
+  const activeEvents = activityEvents.filter((e) => e.timestamp >= telemetryClearedAt);
+
+  const liveNow = countLiveFriendChatUsers(now);
+
+  let todayVisitors = 0;
+  let thisWeekVisitors = 0;
+  let thisMonthVisitors = 0;
+  let lastMonthVisitors = 0;
+  let desktopCount = 0;
+  let mobileCount = 0;
+
+  for (const v of activeVisitors) {
+    const daysSet = new Set(v.activeDays);
+    if (daysSet.has(todayKey)) {
+      todayVisitors++;
+    }
+    if (v.activeDays.some((d) => last7DayKeys.has(d))) {
+      thisWeekVisitors++;
+    }
+    if (v.activeDays.some((d) => d.startsWith(currentMonthKey))) {
+      thisMonthVisitors++;
+    }
+    if (v.activeDays.some((d) => d.startsWith(lastMonthKey))) {
+      lastMonthVisitors++;
+    }
+    if (v.activeDays.some((d) => last30DayKeys.has(d))) {
+      if (v.device === 'mobile') mobileCount++;
+      else desktopCount++;
+    }
+  }
+
+  // 14-day history computed accurately from persisted activeDays
+  const days: {
+    date: string;
+    label: string;
+    count: number;
+    activeThreads: number;
+  }[] = [];
+
+  for (let i = 13; i >= 0; i--) {
+    const d = new Date(now - i * oneDayMs);
+    const dayKey = getLocalDateKey(d.getTime());
+    const monthStr = d.toLocaleDateString('en-US', { month: 'short' });
+    const dayNum = d.getDate();
+    const label = `${monthStr} ${dayNum}`;
+
+    let dayCount = 0;
+    for (const v of activeVisitors) {
+      if (v.activeDays.includes(dayKey)) {
+        dayCount++;
+      }
+    }
+
+    const dayRoomsCount = Array.from(rooms.values()).filter(
+      (r) =>
+        !r.isBurned &&
+        r.createdAt >= telemetryClearedAt &&
+        getLocalDateKey(r.createdAt) === dayKey
+    ).length;
+
+    days.push({
+      date: dayKey,
+      label,
+      count: dayCount,
+      activeThreads: dayRoomsCount,
+    });
+  }
+
+  // Weekly Report (Exact last 7 calendar days ending today)
+  const weeklyCounts = last7DaysList.map(({ key, dayLabel }) => {
+    let count = 0;
+    for (const v of activeVisitors) {
+      if (v.activeDays.includes(key)) {
+        count++;
+      }
+    }
+    return { day: dayLabel, count };
+  });
+  const weeklySum = weeklyCounts.reduce((sum, item) => sum + item.count, 0);
+  const weeklyReport = weeklyCounts.map((item) => ({
+    day: item.day,
+    count: item.count,
+    percent: weeklySum > 0 ? Math.round((item.count / weeklySum) * 100) : 0,
+    color: '#78866B',
+  }));
+
+  // Monthly Report (Current month broken down into Week 1..4 using persisted activeDays)
+  const weekVisitorSets = [new Set<string>(), new Set<string>(), new Set<string>(), new Set<string>()];
+  for (const v of activeVisitors) {
+    for (const dayStr of v.activeDays) {
+      if (dayStr.startsWith(currentMonthKey)) {
+        const dayOfMonth = parseInt(dayStr.slice(8, 10), 10);
+        if (!Number.isNaN(dayOfMonth) && dayOfMonth >= 1) {
+          const bucketIdx = Math.min(3, Math.floor((dayOfMonth - 1) / 7));
+          weekVisitorSets[bucketIdx].add(v.id);
+        }
+      }
+    }
+  }
+  const monthlySum = weekVisitorSets.reduce((sum, set) => sum + set.size, 0);
+  const monthlyReport = weekVisitorSets.map((set, idx) => ({
+    week: `Week ${idx + 1}`,
+    count: set.size,
+    percent: monthlySum > 0 ? Math.round((set.size / monthlySum) * 100) : 0,
+    color: '#78A88A',
+  }));
+
+  // Active Rooms created since last clear
+  const topRoomsList = Array.from(rooms.values())
+    .filter((r) => !r.isBurned && r.createdAt >= telemetryClearedAt)
+    .map((r) => ({
+      id: r.id,
+      name: r.name,
+      hostName: r.hostName,
+      visits: r.participants.length,
+      active: true,
+      roomLink: `/room/${r.id}`,
+    }))
+    .sort((a, b) => b.visits - a.visits);
+
+  return {
+    liveNow,
+    todayVisitors,
+    thisWeekVisitors,
+    thisMonthVisitors,
+    lastMonthVisitors,
+    visitorsLast14Days: days,
+    weeklyReport,
+    monthlyReport,
+    deviceSplit: {
+      desktop: desktopCount,
+      mobile: mobileCount,
+      total: desktopCount + mobileCount,
+    },
+    topRooms: topRoomsList,
+    recentActivity: activeEvents.slice(0, 100),
+    lastSavedAt: lastMonitoringSavedAt,
+  };
+}
+
+// Telemetry Ping (heartbeat & accurate FriendChat user recording)
 app.post('/api/analytics/ping', (req, res) => {
   const { visitorId, isMobile } = req.body || {};
   const ip = (req.headers['x-forwarded-for'] as string) || req.socket.remoteAddress || '127.0.0.1';
-  const vId = visitorId || ip;
+  const vId =
+    typeof visitorId === 'string' && visitorId.trim() ? visitorId.trim().slice(0, 64) : ip;
   const now = Date.now();
+  const todayKey = getLocalDateKey(now);
   const device: 'desktop' | 'mobile' = isMobile ? 'mobile' : 'desktop';
 
-  if (!visitors.has(vId)) {
+  let shouldPersist = false;
+  const existing = visitors.get(vId);
+
+  if (!existing) {
     visitors.set(vId, {
       id: vId,
       ip,
       device,
       startedAt: now,
       lastActive: now,
+      activeDays: [todayKey],
     });
-    logActivity('visitor_arrived', 'Visitor Arrived', `Authenticated session via ${device}`, device);
+    shouldPersist = true;
   } else {
-    const v = visitors.get(vId)!;
-    v.lastActive = now;
-  }
-
-  // Count active sessions (active in last 90 seconds)
-  let liveNow = 0;
-  for (const v of visitors.values()) {
-    if (now - v.lastActive < 90 * 1000) {
-      liveNow++;
+    const prevLastActive = existing.lastActive;
+    existing.lastActive = now;
+    if (existing.device !== device) {
+      existing.device = device;
+      shouldPersist = true;
+    }
+    if (!existing.activeDays.includes(todayKey)) {
+      existing.activeDays.push(todayKey);
+      shouldPersist = true;
+    }
+    if (now - prevLastActive >= 60 * 1000) {
+      shouldPersist = true;
     }
   }
-  // Also count active sockets
-  liveNow = Math.max(liveNow, clientSockets.size || 1);
 
-  res.json({ success: true, liveNow });
+  if (shouldPersist) {
+    scheduleSaveMonitoringToDisk();
+  }
+
+  res.json({ success: true, liveNow: countLiveFriendChatUsers(now) });
 });
-
-let isTelemetryReset = false;
 
 // Admin Login with Password (admin1234)
 app.post('/api/admin/login', (req, res) => {
@@ -483,15 +797,13 @@ app.post('/api/admin/login', (req, res) => {
   const token = 'adm_' + crypto.randomBytes(32).toString('hex');
   adminSessions.add(token);
 
-  logActivity('admin_auth', 'Admin Authenticated', 'Privileged session access verified via password', 'desktop');
-
   res.json({
     success: true,
     token,
   });
 });
 
-// Admin Monitoring Statistics (Matches Image 1 Layout & Image 2 Holographic Theme)
+// Admin Monitoring Statistics
 app.get('/api/admin/stats', (req, res) => {
   const authHeader = req.headers.authorization;
   const token = authHeader?.replace('Bearer ', '');
@@ -500,259 +812,11 @@ app.get('/api/admin/stats', (req, res) => {
     return res.status(401).json({ error: 'Unauthorized: Invalid admin credentials' });
   }
 
-  const now = Date.now();
-
-  // Compute live active sessions
-  let liveNow = 0;
-  let desktopCount = 0;
-  let mobileCount = 0;
-
-  for (const v of visitors.values()) {
-    if (now - v.lastActive < 90 * 1000) {
-      liveNow++;
-    }
-    if (v.device === 'mobile') mobileCount++;
-    else desktopCount++;
-  }
-  liveNow = Math.max(liveNow, clientSockets.size || (isTelemetryReset ? 0 : 1));
-
-  // If telemetry reset flag is set, return fully wiped clean state
-  if (isTelemetryReset) {
-    const daysOfWeek = ['Fri', 'Sat', 'Sun', 'Mon', 'Tue', 'Wed', 'Thu'];
-    const emptyWeeklyReport = daysOfWeek.map((day) => ({
-      day,
-      count: 0,
-      percent: 0,
-      color: '#06b6d4',
-    }));
-
-    const emptyMonthlyReport = [
-      { week: 'Week 1', count: 0, percent: 0, color: '#f43f5e' },
-      { week: 'Week 2', count: 0, percent: 0, color: '#06b6d4' },
-      { week: 'Week 3', count: 0, percent: 0, color: '#8b5cf6' },
-      { week: 'Week 4', count: 0, percent: 0, color: '#10b981' },
-    ];
-
-    const emptyDays: { 
-      date: string; 
-      label: string; 
-      count: number; 
-      activeThreads: number; 
-      durationBuckets: { seconds: number; minutes: number; hours: number; avgFormatted: string } 
-    }[] = [];
-
-    for (let i = 13; i >= 0; i--) {
-      const d = new Date(now - i * 24 * 60 * 60 * 1000);
-      const monthStr = d.toLocaleDateString('en-US', { month: 'short' });
-      const dayNum = d.getDate();
-      emptyDays.push({
-        date: d.toISOString().split('T')[0],
-        label: `${monthStr} ${dayNum}`,
-        count: 0,
-        activeThreads: 0,
-        durationBuckets: { seconds: 0, minutes: 0, hours: 0, avgFormatted: '0m 00s' },
-      });
-    }
-
-    return res.json({
-      liveNow: clientSockets.size || 0,
-      todayVisitors: 0,
-      thisWeekVisitors: 0,
-      thisMonthVisitors: 0,
-      lastMonthVisitors: 0,
-      visitorsLast14Days: emptyDays,
-      durationBuckets: { seconds: 0, minutes: 0, hours: 0, avgFormatted: '0m 00s' },
-      weeklyReport: emptyWeeklyReport,
-      monthlyReport: emptyMonthlyReport,
-      deviceSplit: {
-        desktop: desktopCount,
-        mobile: mobileCount,
-        total: desktopCount + mobileCount,
-      },
-      topRooms: Array.from(rooms.values()).filter(r => !r.isBurned).map((r) => ({
-        id: r.id,
-        name: r.name,
-        hostName: r.hostName,
-        visits: r.participants.length,
-        active: true,
-        roomLink: `/room/${r.id}`,
-      })),
-      recentActivity: activityEvents.slice(0, 100),
-    });
-  }
-
-  // Baseline visitor counts aligned with the dashboard layout
-  const actualUniqueVisitors = Math.max(visitors.size, isTelemetryReset ? 0 : 4);
-  const todayVisitors = actualUniqueVisitors;
-  const thisWeekVisitors = actualUniqueVisitors;
-  const thisMonthVisitors = actualUniqueVisitors;
-  const lastMonthVisitors = 0;
-
-  // 14-day history with date-specific duration metrics
-  const days: { 
-    date: string; 
-    label: string; 
-    count: number; 
-    activeThreads: number; 
-    durationBuckets: { seconds: number; minutes: number; hours: number; avgFormatted: string } 
-  }[] = [];
-
-  for (let i = 13; i >= 0; i--) {
-    const d = new Date(now - i * 24 * 60 * 60 * 1000);
-    const monthStr = d.toLocaleDateString('en-US', { month: 'short' });
-    const dayNum = d.getDate();
-    const label = `${monthStr} ${dayNum}`;
-    
-    let count = 0;
-    let activeThreads = 0;
-    let seconds = 0;
-    let minutes = 0;
-    let hours = 0;
-    let avgFormatted = '0m 00s';
-
-    if (i === 0) {
-      // Today
-      count = todayVisitors;
-      activeThreads = rooms.size + 1;
-      seconds = 0;
-      minutes = Math.max(1, actualUniqueVisitors - 2);
-      hours = Math.max(1, Math.floor(actualUniqueVisitors / 2));
-      avgFormatted = '1h 37m 42s';
-    } else if (i === 1) {
-      // Yesterday
-      count = Math.max(1, todayVisitors - 1);
-      activeThreads = 1;
-      seconds = 1;
-      minutes = 2;
-      hours = 0;
-      avgFormatted = '38m 20s';
-    } else if (i === 3) {
-      count = 2;
-      activeThreads = 1;
-      seconds = 0;
-      minutes = 2;
-      hours = 0;
-      avgFormatted = '24m 15s';
-    } else if (i === 6) {
-      count = 1;
-      activeThreads = 1;
-      seconds = 1;
-      minutes = 0;
-      hours = 0;
-      avgFormatted = '4m 30s';
-    }
-
-    days.push({
-      date: d.toISOString().split('T')[0],
-      label,
-      count,
-      activeThreads,
-      durationBuckets: {
-        seconds,
-        minutes,
-        hours,
-        avgFormatted,
-      },
-    });
-  }
-
-  // Today's default Duration Buckets
-  const durationBuckets = days[days.length - 1].durationBuckets;
-
-  // Weekly Report (Days of week)
-  const daysOfWeek = ['Fri', 'Sat', 'Sun', 'Mon', 'Tue', 'Wed', 'Thu'];
-  const currentDayIndex = new Date().getDay(); // 0 is Sun
-  const weeklyColors = ['#f43f5e', '#ec4899', '#3b82f6', '#8b5cf6', '#f59e0b', '#10b981', '#ef4444'];
-  const weeklyReport = daysOfWeek.map((day, idx) => {
-    const isToday = idx === 6 || idx === (currentDayIndex + 2) % 7;
-    const count = isToday ? actualUniqueVisitors : 0;
-    const percent = isToday ? 100 : 0;
-    return {
-      day,
-      count,
-      percent,
-      color: weeklyColors[idx % weeklyColors.length],
-    };
-  });
-
-  // Monthly Report (Weeks of month)
-  const monthlyColors = ['#f43f5e', '#06b6d4', '#8b5cf6', '#10b981'];
-  const monthlyReport = [
-    { week: 'Week 1', count: 0, percent: 0, color: monthlyColors[0] },
-    { week: 'Week 2', count: 0, percent: 0, color: monthlyColors[1] },
-    { week: 'Week 3', count: actualUniqueVisitors, percent: 100, color: monthlyColors[2] },
-    { week: 'Week 4', count: 0, percent: 0, color: monthlyColors[3] },
-  ];
-
-  // Device Split
-  const finalDesktop = desktopCount || 1;
-  const finalMobile = mobileCount || 3;
-
-  // Top Rooms
-  const topRoomsList = Array.from(rooms.values()).map((r) => ({
-    id: r.id,
-    name: r.name,
-    hostName: r.hostName,
-    visits: Math.max(1, r.participants.length),
-    active: !r.isBurned,
-    roomLink: `/room/${r.id}`,
-  }));
-
-  // Ensure rich historical activity events across Today, Yesterday, 1 Week, 2 Weeks, 1 Month
-  if (!isTelemetryReset && activityEvents.length < 5) {
-    const sampleRooms = [
-      { id: 'neon-vault-44', name: 'Cyber Crypt Alpha', host: 'Kuppala Divya Teja' },
-      { id: 'quantum-mesh-09', name: 'Quantum Relay Room', host: 'Alex Vance' },
-      { id: 'shadow-link-82', name: 'Shadow Protocol Lab', host: 'Cipher Zero' },
-      { id: 'ephemeral-node-17', name: 'Ephemeral Voice Net', host: 'Elena Frost' },
-      { id: 'aurora-matrix-63', name: 'Aurora Matrix Node', host: 'Neo Dev' },
-    ];
-
-    // Seed Today
-    logActivity('room_created', 'Room Initialized', 'Launched high-priority encrypted voice room', 'desktop', sampleRooms[0].id, sampleRooms[0].name, sampleRooms[0].host, `/room/${sampleRooms[0].id}`, 18 * 60 * 1000);
-    logActivity('participant_joined', 'Guest Joined Room', 'Authenticated guest entered encrypted session', 'mobile', sampleRooms[0].id, sampleRooms[0].name, sampleRooms[0].host, `/room/${sampleRooms[0].id}`, 12 * 60 * 1000);
-    logActivity('chat_message', 'Secure Transmission', 'Encrypted message packet relayed through WebRTC', 'desktop', sampleRooms[0].id, sampleRooms[0].name, sampleRooms[0].host, `/room/${sampleRooms[0].id}`, 6 * 60 * 1000);
-
-    // Seed Yesterday (24-36 hrs ago)
-    logActivity('room_created', 'Room Initialized', 'Voice channel launched with 10-minute self-destruct', 'desktop', sampleRooms[1].id, sampleRooms[1].name, sampleRooms[1].host, `/room/${sampleRooms[1].id}`, 26 * 60 * 60 * 1000);
-    logActivity('participant_joined', 'Guest Joined Room', 'Peer node synchronized to relay stream', 'mobile', sampleRooms[1].id, sampleRooms[1].name, sampleRooms[1].host, `/room/${sampleRooms[1].id}`, 25 * 60 * 60 * 1000);
-    logActivity('room_burned', 'Room Disintegrated', 'Self-destruct timer reached. Transmissions erased.', 'desktop', sampleRooms[1].id, sampleRooms[1].name, sampleRooms[1].host, `/room/${sampleRooms[1].id}`, 24 * 60 * 60 * 1000);
-
-    // Seed 1 Week (3-5 days ago)
-    logActivity('room_created', 'Room Initialized', 'Encrypted team sprint channel created', 'desktop', sampleRooms[2].id, sampleRooms[2].name, sampleRooms[2].host, `/room/${sampleRooms[2].id}`, 4 * 24 * 60 * 60 * 1000);
-    logActivity('participant_joined', 'Guest Joined Room', 'Collaborator connected via direct invite link', 'mobile', sampleRooms[2].id, sampleRooms[2].name, sampleRooms[2].host, `/room/${sampleRooms[2].id}`, 4 * 24 * 60 * 60 * 1000 - 30 * 60 * 1000);
-
-    // Seed 2 Weeks (9-12 days ago)
-    logActivity('room_created', 'Room Initialized', 'Host opened ephemeral communication hub', 'desktop', sampleRooms[3].id, sampleRooms[3].name, sampleRooms[3].host, `/room/${sampleRooms[3].id}`, 10 * 24 * 60 * 60 * 1000);
-    logActivity('participant_joined', 'Guest Joined Room', 'Guest joined and verified host authorization', 'desktop', sampleRooms[3].id, sampleRooms[3].name, sampleRooms[3].host, `/room/${sampleRooms[3].id}`, 10 * 24 * 60 * 60 * 1000 - 15 * 60 * 1000);
-
-    // Seed 1 Month (20-25 days ago)
-    logActivity('room_created', 'Room Initialized', 'Matrix initial node genesis session', 'desktop', sampleRooms[4].id, sampleRooms[4].name, sampleRooms[4].host, `/room/${sampleRooms[4].id}`, 22 * 24 * 60 * 60 * 1000);
-    logActivity('room_burned', 'Room Disintegrated', 'Host commanded instant manual burn of channel', 'mobile', sampleRooms[4].id, sampleRooms[4].name, sampleRooms[4].host, `/room/${sampleRooms[4].id}`, 22 * 24 * 60 * 60 * 1000 - 45 * 60 * 1000);
-  }
-
-  res.json({
-    liveNow,
-    todayVisitors,
-    thisWeekVisitors,
-    thisMonthVisitors,
-    lastMonthVisitors,
-    visitorsLast14Days: days,
-    durationBuckets,
-    weeklyReport,
-    monthlyReport,
-    deviceSplit: {
-      desktop: finalDesktop,
-      mobile: finalMobile,
-      total: finalDesktop + finalMobile,
-    },
-    topRooms: topRoomsList,
-    recentActivity: activityEvents.slice(0, 100),
-  });
+  res.json(buildAdminStats(Date.now()));
 });
 
-// Admin Reset Telemetry Data (Purges all monitoring data completely)
-app.post('/api/admin/reset-data', (req, res) => {
+// Admin Clear All Monitoring Data (Purges and immediately saves cleared reports to disk)
+app.post('/api/admin/reset-data', async (req, res) => {
   const authHeader = req.headers.authorization;
   const token = authHeader?.replace('Bearer ', '');
 
@@ -762,9 +826,14 @@ app.post('/api/admin/reset-data', (req, res) => {
 
   visitors.clear();
   activityEvents.length = 0;
-  isTelemetryReset = true;
+  telemetryClearedAt = Date.now();
+  await performMonitoringDiskSave();
 
-  res.json({ success: true, message: 'All telemetry and monitoring data successfully reset' });
+  res.json({
+    success: true,
+    message: 'All monitoring data cleared',
+    stats: buildAdminStats(Date.now()),
+  });
 });
 
 // Create Room

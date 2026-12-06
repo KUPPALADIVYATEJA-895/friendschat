@@ -119,12 +119,6 @@ export interface DailyVisitorRecord {
   label: string;
   count: number;
   activeThreads: number;
-  durationBuckets: {
-    seconds: number;
-    minutes: number;
-    hours: number;
-    avgFormatted: string;
-  };
 }
 
 export interface AdminActivityItem {
@@ -147,12 +141,12 @@ export interface AdminMonitoringData {
   thisMonthVisitors: number;
   lastMonthVisitors: number;
   visitorsLast14Days: DailyVisitorRecord[];
-  durationBuckets: { seconds: number; minutes: number; hours: number; avgFormatted: string };
   weeklyReport: { day: string; count: number; percent: number; color: string }[];
   monthlyReport: { week: string; count: number; percent: number; color: string }[];
   deviceSplit: { desktop: number; mobile: number; total: number };
   topRooms: { id: string; name: string; hostName: string; visits: number; active: boolean; roomLink: string }[];
   recentActivity: AdminActivityItem[];
+  lastSavedAt?: number;
 }
 
 export type WSMessage =
